@@ -16,7 +16,7 @@ import {
   getUsersByOrganization,
   getAllUsers,
   getOrganizations,
-  getWeeklyTasksByMembersAndYear,
+  getWeeklyTasksByMembersAndYearAllOrgs,
   listInnovationActivities,
   getOrgEvaluations,
   getOrgEvalPublish,
@@ -290,7 +290,8 @@ function TeamLeadEvalView() {
       const [seList, mfList, weeklyTasks, innovations] = await Promise.all([
         getSelfEvaluationsByUsers(active.map(m => m.id), year),
         getMentoringFormsByUsers(active.map(m => m.id), year),
-        getWeeklyTasksByMembersAndYear(active.map(m => ({ id: m.id, organizationId: m.organizationId })), year),
+        // AI 성과요약이 타 팀 공동수행 주간항목까지 포함하도록 '전사 풀' 귀속 사용(챗봇과 동일 커버리지)
+        getWeeklyTasksByMembersAndYearAllOrgs(active.map(m => ({ id: m.id, organizationId: m.organizationId })), year),
         listInnovationActivities(year),
       ]);
 

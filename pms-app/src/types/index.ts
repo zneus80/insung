@@ -199,6 +199,8 @@ export interface Goal {
   completionExecApprovedAt?: Date;
   completionTopApprovedBy?: string;    // 상위임원 완료 최종 확인 (v0.9.3)
   completionTopApprovedAt?: Date;
+  /** 완료(COMPLETED) 전환 시각 — 전사 업무추진현황 '완료 항목' 신규 배지(확인 전) 판정용 */
+  completedAt?: Date;
 
   // 본인 휴지통 표시 — 설정 시 본인의 My 목표 목록에서는 숨김, 팀장·임원은 계속 확인 가능
   trashedAt?: Date;

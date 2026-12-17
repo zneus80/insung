@@ -308,6 +308,7 @@ function MemberResultView({
   const [isPublished, setIsPublished] = useState(false);
   const [eval_, setEval] = useState<IndividualEvaluation | null>(null);
   const [orgEval, setOrgEval] = useState<OrganizationEvaluation | null>(null);
+  const [orgPublished, setOrgPublished] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // yearProp이 외부에서 변경되면(팀장 연도탭) 동기화
@@ -353,7 +354,8 @@ function MemberResultView({
           walk = walk.parentId ? allOrgs.find(o => o.id === walk!.parentId) : undefined;
         }
       }
-      // 공개 전에는 조직등급 미노출 (§6-1)
+      // 공개 전에는 조직등급 '값'은 미노출 (§6-1) — 다만 공개여부(orgPublished)로 플레이스홀더 카드는 표시
+      setOrgPublished(orgPublished);
       setOrgEval(orgPublished ? (chosen ?? null) : null);
 
       // 개인평가는 published 일 때만 표시
@@ -393,10 +395,16 @@ function MemberResultView({
       {standalone && (
         <YearTabBar selectedYear={selectedYear} yearTabs={YEAR_TABS} onChange={setSelectedYear} />
       )}
-      <div className="flex-1 overflow-y-auto p-6 max-w-xl space-y-6">
-        <div className="space-y-4">
-          {/* 조직 평가등급 — 조직평가 확정(APPROVED) 시 published 와 무관하게 노출 */}
-          {orgEval && (
+      <div className="flex-1 overflow-y-auto p-6 max-w-3xl space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+          {/* 조직 평가등급 — '조직평가결과 공개' 후에만 등급 노출. 공개 전/확정 전에는 플레이스홀더 카드. */}
+          {!orgPublished ? (
+            <div className="rounded-xl border bg-white p-8 flex flex-col items-center gap-3 text-center">
+              <Lock className="h-10 w-10 text-gray-300" />
+              <p className="text-sm font-semibold text-gray-500">조직 평가 결과는 아직 공개되지 않았습니다.</p>
+              <p className="text-sm text-gray-400">HR관리자가 공개하면 이곳에서 확인할 수 있습니다.</p>
+            </div>
+          ) : orgEval ? (
             <div className="rounded-xl border bg-white p-5 space-y-3">
               <h2 className="font-semibold text-gray-900">조직 평가등급</h2>
               <div className="flex items-center gap-3">
@@ -406,13 +414,18 @@ function MemberResultView({
                 </span>
               </div>
             </div>
+          ) : (
+            <div className="rounded-xl border bg-white p-5 space-y-1">
+              <h2 className="font-semibold text-gray-900">조직 평가등급</h2>
+              <p className="text-sm text-gray-400">조직 평가등급이 아직 확정되지 않았습니다.</p>
+            </div>
           )}
 
           {/* 개인 평가결과 — HR 일괄 공개 후에만 노출 */}
           {!isPublished ? (
             <div className="rounded-xl border bg-white p-8 flex flex-col items-center gap-3 text-center">
               <Lock className="h-10 w-10 text-gray-300" />
-              <p className="font-semibold text-gray-500">개인 평가 결과는 아직 공개되지 않았습니다.</p>
+              <p className="text-sm font-semibold text-gray-500">개인 평가 결과는 아직 공개되지 않았습니다.</p>
               <p className="text-sm text-gray-400">HR관리자가 공개하면 이곳에서 확인할 수 있습니다.</p>
             </div>
           ) : !eval_ ? (

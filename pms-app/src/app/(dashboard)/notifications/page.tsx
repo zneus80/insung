@@ -30,7 +30,7 @@ import type { AppNotification, NotificationCategory } from '@/types';
 
 const CATEGORY_META: Record<NotificationCategory, { label: string; icon: React.ReactNode; color: string }> = {
   GOAL:        { label: '핵심목표',     icon: <Target className="h-4 w-4" />,             color: 'text-blue-600 bg-blue-50' },
-  WEEKLY_TASK: { label: '주간업무',     icon: <ClipboardList className="h-4 w-4" />,      color: 'text-green-600 bg-green-50' },
+  WEEKLY_TASK: { label: '위클리 리포트', icon: <ClipboardList className="h-4 w-4" />,      color: 'text-green-600 bg-green-50' },
   ONEONONE:    { label: '1on1',        icon: <MessageCircle className="h-4 w-4" />,      color: 'text-purple-600 bg-purple-50' },
   EVALUATION:  { label: '평가',         icon: <Award className="h-4 w-4" />,              color: 'text-orange-600 bg-orange-50' },
   MENTORING:   { label: '육성면담서',   icon: <MessageSquareHeart className="h-4 w-4" />, color: 'text-pink-600 bg-pink-50' },
@@ -347,6 +347,10 @@ export default function NotificationsPage() {
   }
 
   const unreadCount = items.filter(i => !i.read).length;
+  // 선택한 카테고리가 더 이상 없으면(탭 숨김) 전체로 복귀 — 빈 화면에 갇히지 않도록
+  useEffect(() => {
+    if (filter !== 'ALL' && !items.some(i => i.category === filter)) setFilter('ALL');
+  }, [items, filter]);
   const filtered = filter === 'ALL' ? items : items.filter(i => i.category === filter);
   const allFilteredSelected = filtered.length > 0 && selected.size === filtered.length;
 
@@ -420,12 +424,18 @@ export default function NotificationsPage() {
           </div>
         </div>
 
-        {/* 카테고리 필터 — 보안(SECURITY) 탭은 HR관리자·마스터에게만 노출(보안 알림 수신자) */}
+        {/* 카테고리 필터 — 실제 보유한 카테고리만 노출(없으면 숨김). 보안은 HR관리자·마스터에게만. */}
         <div className="flex flex-wrap gap-2">
-          {([
-            'ALL', 'GOAL', 'WEEKLY_TASK', 'EVALUATION', 'MENTORING',
-            ...((userProfile?.isHrAdmin || userProfile?.isHrMaster) ? ['SECURITY'] as const : []),
-          ] as (NotificationCategory | 'ALL')[]).map(c => (
+          {(() => {
+            const present = new Set(items.map(i => i.category));
+            const base: NotificationCategory[] = ['GOAL', 'WEEKLY_TASK', 'EVALUATION', 'MENTORING', 'ONEONONE'];
+            const tabs: (NotificationCategory | 'ALL')[] = [
+              'ALL',
+              ...base.filter(c => present.has(c)),
+              ...(((userProfile?.isHrAdmin || userProfile?.isHrMaster) && present.has('SECURITY')) ? ['SECURITY'] as NotificationCategory[] : []),
+            ];
+            return tabs;
+          })().map(c => (
             <button
               key={c}
               onClick={() => setFilter(c)}

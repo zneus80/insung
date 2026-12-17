@@ -24,9 +24,10 @@ import {
 } from '@/lib/firestore';
 import Header from '@/components/layout/Header';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Target, TrendingUp, CheckCircle, Clock, Users, ArrowRight, Building2, LayoutList, Bell, ChevronRight, Trash2, FileText } from 'lucide-react';
+import { Target, TrendingUp, CheckCircle, Clock, Users, ArrowRight, Building2, LayoutList, Bell, ChevronRight, Trash2, FileText, Trophy } from 'lucide-react';
 import GoalCard from '@/components/goals/GoalCard';
 import MileageCard from '@/components/mileage/MileageCard';
+import MileageTop10Modal from '@/components/mileage/MileageTop10Modal';
 import { OrgTreeNode, buildTree, findDescendantIds, avgProgress } from '@/components/goals/OrgGoalTree'; // findDescendantIds: ExecDashboard에서 사용
 import { CompanyProgressBody } from '@/app/(dashboard)/progress/company/page';
 import PolicyGuideButton from '@/components/dashboard/PolicyGuideButton';
@@ -351,6 +352,7 @@ function ExecDashboard() {
   const [orgGoalMap, setOrgGoalMap] = useState<Record<string, AnnualGoal>>({});
   const [myDivisionName, setMyDivisionName] = useState<string>('');
   const [myDivisionId, setMyDivisionId] = useState<string>('');
+  const [showTop10, setShowTop10] = useState(false); // ISKMS 마일리지 TOP 10 팝업(임원 — 마일리지 카드 없음)
   const [recentAnnouncements, setRecentAnnouncements] = useState<Announcement[]>([]);
   const [expandedAnnouncementId, setExpandedAnnouncementId] = useState<string | null>(null);
   const [execPendingCount, setExecPendingCount] = useState(0);
@@ -518,9 +520,18 @@ function ExecDashboard() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowTop10(true)}
+              title="ISKMS 마일리지 TOP 10"
+              className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-sm font-medium text-amber-700 hover:bg-amber-100 transition-colors"
+            >
+              <Trophy className="h-4 w-4" />
+              ISKMS TOP 10
+            </button>
             <PolicyGuideButton />
           </div>
         </div>
+        {showTop10 && <MileageTop10Modal onClose={() => setShowTop10(false)} />}
 
         {/* ① 연간 목표 배너 — 회사 경영목표 + (있다면) 본인 부문/공장 목표 */}
         {(() => {

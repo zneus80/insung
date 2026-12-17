@@ -5,6 +5,7 @@ import { getAllUsers, getOrganizationsForYear, getOrgEvaluations, getAllIndividu
 import { compareOrgByDisplayOrder } from '@/lib/approval-filters';
 import { roleRank } from '@/lib/user-sort';
 import { useAuth } from '@/contexts/AuthContext';
+import { useActiveYear } from '@/contexts/ActiveYearContext';
 import Header from '@/components/layout/Header';
 import MemberInfoModal from '@/components/members/MemberInfoModal';
 import AuthGuard from '@/components/layout/AuthGuard';
@@ -25,7 +26,6 @@ const GRADE_COLORS: Record<EvaluationGrade, string> = {
   E: 'bg-red-100 text-red-700',
 };
 
-const YEARS = Array.from({ length: 3 }, (_, i) => new Date().getFullYear() - i);
 
 /** 임원 최종 확정 등급 — status 가 확정(EXEC_CONFIRMED/PUBLISHED)일 때만 인정.
  *  쿼터 재확정 등으로 무효화되면 status 가 이전 단계로 복원되므로, 남아있는 execGrade 는 '확정'으로 보지 않는다. */
@@ -44,7 +44,11 @@ export default function EvaluationHistoryPage() {
 
 function EvaluationHistoryContent() {
   const { userProfile } = useAuth();
-  const [selectedYear, setSelectedYear] = useState(YEARS[0]);
+  // 연도 목록·기본값 = 활성 연도 기준(달력 연도 아님) — 1월에 지난 연도 평가를 검토할 때 빈 새해가 뜨지 않도록
+  const { activeYear } = useActiveYear();
+  const YEARS = [activeYear, activeYear - 1, activeYear - 2];
+  const [selectedYear, setSelectedYear] = useState(activeYear);
+  useEffect(() => { setSelectedYear(activeYear); }, [activeYear]);
   const [evals, setEvals] = useState<IndividualEvaluation[]>([]);
   const [prevEvals, setPrevEvals] = useState<IndividualEvaluation[]>([]);
   const [users, setUsers] = useState<Record<string, User>>({});

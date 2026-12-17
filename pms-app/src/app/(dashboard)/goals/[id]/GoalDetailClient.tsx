@@ -245,6 +245,7 @@ export default function GoalDetailPage() {
       const { deleteField } = await import('firebase/firestore');
       await updateGoal(id, {
         status: 'COMPLETED', progress: 100,
+        completedAt: new Date(),   // 전사 '완료 항목' 신규 배지 판정 기준
         completionLeadApprovedBy: deleteField(), completionLeadApprovedAt: deleteField(),
         completionHqApprovedBy: deleteField(), completionHqApprovedAt: deleteField(),
         completionExecApprovedBy: deleteField(), completionExecApprovedAt: deleteField(),

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import {
   getAllUsers, getOrganizations, getMentoringFormsByUsers,
@@ -10,7 +10,7 @@ import { useActiveYear } from '@/contexts/ActiveYearContext';
 import { useAuth } from '@/contexts/AuthContext';
 import Header from '@/components/layout/Header';
 import AuthGuard from '@/components/layout/AuthGuard';
-import { ChevronDown, ChevronRight, MessageSquareHeart, AlertCircle, Pencil, Search } from 'lucide-react';
+import { ChevronDown, ChevronRight, MessageSquareHeart, AlertCircle, Pencil, Search, X } from 'lucide-react';
 import MemberInfoModal from '@/components/members/MemberInfoModal';
 import MentoringPerfBody from '@/components/evaluation/MentoringPerfBody';
 import AttendanceBody from '@/components/evaluation/AttendanceBody';
@@ -70,6 +70,30 @@ function MentoringAllContent() {
   // URL ?user= 자동 선택 1회 플래그 (로드 후)
   const userParam = searchParams.get('user');
   const [userParamApplied, setUserParamApplied] = useState(false);
+
+  // 신규 제출 작은 배지 — 입장 직전 '마지막 확인시각' 스냅샷(이번 방문 동안 유지). 입장 시 now 로 갱신(사이드바 점 해제).
+  const submitSeenAt = useMemo(() => {
+    if (typeof window === 'undefined' || !userProfile) return 0;
+    return Number(localStorage.getItem(`seenFormSubmits_${userProfile.id}`) ?? 0);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userProfile?.id]);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !userProfile) return;
+    localStorage.setItem(`seenFormSubmits_${userProfile.id}`, String(Date.now()));
+  }, [userProfile?.id]);
+  const [newOnly, setNewOnly] = useState(false); // '신규 N' 배지 클릭 시 신규 제출 인원만 필터
+  useEffect(() => { setNewOnly(false); }, [selectedYear]); // 연도 바꾸면 신규 필터 해제
+  const subTime = (d?: Date) => (d instanceof Date ? d.getTime() : 0);
+  // 신규 제출(마지막 확인 이후, 제출완료) 인원 집계 — 사람 단위(육성면담서·자기평가 중 하나라도 신규면 포함), 최근 제출시각 보관
+  const newSubmit = useMemo(() => {
+    const ids = new Set<string>();
+    const timeById = new Map<string, number>();
+    const add = (uid: string, t: number) => { ids.add(uid); timeById.set(uid, Math.max(timeById.get(uid) ?? 0, t)); };
+    for (const [uid, f] of Object.entries(forms)) if (f.status === 'SUBMITTED') { const t = subTime(f.submittedAt); if (t > submitSeenAt) add(uid, t); }
+    if (fullView) for (const [uid, s] of Object.entries(selfEvals)) if (s.status === 'SUBMITTED') { const t = subTime(s.submittedAt); if (t > submitSeenAt) add(uid, t); }
+    return { ids, timeById, count: ids.size };
+  }, [forms, selfEvals, fullView, submitSeenAt]);
+  const newSubmitCount = newSubmit.count;
 
   useEffect(() => {
     (async () => {
@@ -179,9 +203,22 @@ function MentoringAllContent() {
         {/* 좌측: 조직/팀원 목록 */}
         <div className="w-72 border-r overflow-y-auto flex-shrink-0 bg-gray-50">
           <div className="p-4 space-y-1">
-            <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-2">
-              {selectedYear}년 육성면담서{fullView ? '·자기평가' : ''}
-            </p>
+            <div className="flex items-center gap-1.5 mb-2">
+              <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">
+                {selectedYear}년 육성면담서{fullView ? '·자기평가' : ''}
+              </p>
+              {selectedYear === activeYear && newSubmitCount > 0 && (
+                <button
+                  onClick={() => setNewOnly(v => !v)}
+                  title={newOnly ? '전체 보기' : '신규 제출 인원만 보기'}
+                  className={cn('inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-bold transition-colors',
+                    newOnly ? 'bg-green-600 text-white' : 'bg-green-100 text-green-700 hover:bg-green-200')}
+                >
+                  <span className={cn('h-1.5 w-1.5 rounded-full', newOnly ? 'bg-white' : 'bg-green-500')} />신규 {newSubmitCount}
+                  {newOnly && <X className="h-2.5 w-2.5" />}
+                </button>
+              )}
+            </div>
             {/* 검색 */}
             <div className="mb-3">
               <SearchInput
@@ -220,6 +257,36 @@ function MentoringAllContent() {
                       <span className="truncate flex items-center gap-1">
                         {u.name}{u.position ? ` (${u.position})` : ''}
                         {f?.editRequestPending && <span className="inline-block h-1.5 w-1.5 rounded-full bg-red-500" title="수정 요청 대기 중" />}
+                      </span>
+                      {f && (
+                        <span className={cn('shrink-0 ml-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium', STATUS_COLOR[f.status])}>
+                          {STATUS_LABEL[f.status]}
+                        </span>
+                      )}
+                    </button>
+                  );
+                });
+              })()
+            ) : newOnly ? (
+              // 신규 제출 인원만 — 최근 제출순 평면 목록
+              (() => {
+                const list = users.filter(u => newSubmit.ids.has(u.id))
+                  .slice().sort((a, b) => (newSubmit.timeById.get(b.id) ?? 0) - (newSubmit.timeById.get(a.id) ?? 0));
+                if (list.length === 0) return <p className="text-sm text-gray-400 px-2 py-4">신규 제출 인원이 없습니다.</p>;
+                return list.map(u => {
+                  const f = forms[u.id];
+                  return (
+                    <button
+                      key={u.id}
+                      onClick={() => handleSelectUser(u)}
+                      className={cn(
+                        'w-full flex items-center justify-between px-2 py-1.5 rounded-md text-left text-xs transition-colors',
+                        selectedUser?.id === u.id ? 'bg-blue-100 text-blue-800 font-medium' : 'text-gray-600 hover:bg-gray-100',
+                      )}
+                    >
+                      <span className="truncate flex items-center gap-1">
+                        <span className="h-1.5 w-1.5 rounded-full bg-green-500 shrink-0" title="신규 제출" />
+                        {u.name}{u.position ? ` (${u.position})` : ''}
                       </span>
                       {f && (
                         <span className={cn('shrink-0 ml-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium', STATUS_COLOR[f.status])}>

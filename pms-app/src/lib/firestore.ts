@@ -14,6 +14,7 @@ import {
   query,
   where,
   orderBy,
+  limit,
   serverTimestamp,
   Timestamp,
   arrayUnion,
@@ -553,7 +554,40 @@ export async function createGoal(data: Omit<Goal, 'id' | 'createdAt' | 'updatedA
 export async function updateGoal(id: string, data: Partial<Goal>) {
   const updateData: DocumentData = { ...data, updatedAt: serverTimestamp() };
   if (data.dueDate) updateData.dueDate = Timestamp.fromDate(data.dueDate);
+  if (data.completedAt) updateData.completedAt = Timestamp.fromDate(data.completedAt);
   await updateDoc(doc(db, COLLECTIONS.GOALS, id), updateData);
+}
+
+/** HR 전사 육성면담서·자기평가 '신규 제출' 작은 배지용 — since 이후 제출(submittedAt)된 육성면담서/자기평가가 있는지. */
+export async function hasNewFormSubmissionsSince(since: Date): Promise<boolean> {
+  const ts = Timestamp.fromDate(since);
+  try {
+    const [m, s] = await Promise.all([
+      getDocs(query(collection(db, COLLECTIONS.MENTORING_FORMS), where('submittedAt', '>', ts), orderBy('submittedAt', 'desc'), limit(1))),
+      getDocs(query(collection(db, COLLECTIONS.SELF_EVALUATIONS), where('submittedAt', '>', ts), orderBy('submittedAt', 'desc'), limit(1))),
+    ]);
+    return !m.empty || !s.empty;
+  } catch {
+    return false; // 인덱스 준비 전·권한 등 실패 시 배지 미표시(비파괴)
+  }
+}
+
+/** 전사 '완료 항목' 신규 배지용 — since 이후 완료(COMPLETED) 전환된 목표가 있는지. (completedAt 단일 필드 범위쿼리) */
+export async function hasNewCompletedGoalsSince(since: Date): Promise<boolean> {
+  try {
+    const snap = await getDocs(query(
+      collection(db, COLLECTIONS.GOALS),
+      where('completedAt', '>', Timestamp.fromDate(since)),
+      orderBy('completedAt', 'desc'),
+      limit(10),
+    ));
+    return snap.docs.some(d => {
+      const data = d.data();
+      return data.status === 'COMPLETED' && !data.trashedAt && !data.softDeletedAt;
+    });
+  } catch {
+    return false; // 인덱스 준비 전·권한 등 실패 시 배지 미표시(비파괴)
+  }
 }
 
 export async function deleteGoal(id: string) {
@@ -619,6 +653,7 @@ export async function getAllGoalsByYear(year: number): Promise<Goal[]> {
     completionLeadApprovedAt: fromTimestamp(d.data().completionLeadApprovedAt),
     completionHqApprovedAt: fromTimestamp(d.data().completionHqApprovedAt),
     completionExecApprovedAt: fromTimestamp(d.data().completionExecApprovedAt),
+    completedAt: fromTimestamp(d.data().completedAt),
     autoAbandonedByOrgChange: d.data().autoAbandonedByOrgChange ?? false,
   } as Goal));
   return applyViewScopeGoals(goals.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()));
@@ -2735,6 +2770,28 @@ export async function upsertTeamWeeklyTask(
   await setDoc(doc(db, COLLECTIONS.WEEKLY_TASKS, docId), payload, { merge: true });
 }
 
+/**
+ * 주간업무 단일 일반업무 항목의 '중요(별표)' 표시만 토글 — 자기평가 '업무 찾기' 팝업용.
+ * 해당 주차 문서의 hasDoneItems 중 itemId 항목의 important 만 바꿔 쓴다(동시편집 보존 위해 read-modify-write + merge).
+ * target: 팀 문서(kind:'team', orgId) 또는 레거시 개인 문서(kind:'legacy', userId).
+ * 반환: 항목을 찾아 반영했으면 true, 문서/항목이 없으면 false.
+ */
+export async function setWeeklyItemImportant(
+  target: { kind: 'team'; orgId: string } | { kind: 'legacy'; userId: string },
+  year: number, week: number, itemId: string, important: boolean,
+): Promise<boolean> {
+  const ownerId = target.kind === 'team' ? target.orgId : target.userId;
+  const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, weeklyTaskDocId(ownerId, year, week));
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return false;
+  const hd: SimpleTaskItem[] = (snap.data().hasDoneItems ?? []) as SimpleTaskItem[];
+  let found = false;
+  const next = hd.map(i => (i.id === itemId ? (found = true, { ...i, important }) : i));
+  if (!found) return false;
+  await setDoc(ref, { hasDoneItems: next, updatedAt: serverTimestamp() }, { merge: true });
+  return true;
+}
+
 export async function upsertWeeklyTask(
   userId: string, year: number, week: number,
   orgId: string, weekStart: Date, weekEnd: Date,
@@ -2958,6 +3015,16 @@ function explodeTeamDocsToMembers(
   return out.sort((a, b) => a.weekNumber - b.weekNumber);
 }
 
+/** 한 팀(조직)의 연간 팀 주간문서(원본) — 분해하지 않고 전 구성원 항목 그대로. 자기평가 '업무 찾기' 팝업용. */
+export async function getTeamWeeklyTasksByYear(orgId: string, year: number): Promise<WeeklyTask[]> {
+  if (!orgId) return [];
+  const ids: string[] = [];
+  for (let w = 1; w <= 53; w++) ids.push(teamWeeklyDocId(orgId, year, w));
+  const snaps = await Promise.all(ids.map(id => getDoc(doc(db, COLLECTIONS.WEEKLY_TASKS, id))));
+  const docs = snaps.filter(s => s.exists()).map(s => toWeeklyTask(s)).filter(t => !!t.teamOrgId);
+  return applyViewScopeWeekly(docs);
+}
+
 /** 멤버들의 연간 주간실적 — 팀 문서(authorId 귀속) + 레거시 개인 문서 병합. 평가/AI 조회용. */
 /** 해당 연도의 모든 주간업무 문서(팀+레거시)를 단일 쿼리로 조회 — 전사 집계(AI 분석 등)용.
  *  멤버별 함수는 조직×53주 getDoc 을 발사해 전사 범위에선 과부하(resource-exhausted)가 나므로 이 함수를 사용. */
@@ -3036,6 +3103,30 @@ export async function getWeeklyTasksByMembersAndYear(
   const [teamSnaps, legacyResults] = await Promise.all([teamSnapsP, legacyP]);
   const teamDocs = await applyViewScopeWeekly(teamSnaps.filter(s => s.exists()).map(s => toWeeklyTask(s)).filter(t => !!t.teamOrgId));
   const legacyDocs = await applyViewScopeWeekly(legacyResults.flatMap(snap => snap.docs.map(d => toWeeklyTask(d))).filter(t => !t.teamOrgId));
+  return explodeTeamDocsToMembers(teamDocs, legacyDocs, members);
+}
+
+/**
+ * 멤버들의 연간 주간실적 — '전사' 팀문서 풀에서 귀속.
+ * getWeeklyTasksByMembersAndYear 와 달리 멤버 소속 조직뿐 아니라 '모든 조직'의 팀문서를 풀로 삼아,
+ * 타 팀 공동수행(핵심업무 실적에 참여인원으로 지정된) 주간항목까지 해당 멤버 실적으로 포함한다.
+ * 귀속 규칙(작성자=본인 조직 / 참여자=조직 무관)은 explodeTeamDocsToMembers 로 공통 사용 → AI 챗봇과 동일 커버리지.
+ * AI 성과요약 등 '전사 참여 실적'을 빠짐없이 봐야 하는 평가 집계용. (전사 1쿼리)
+ */
+export async function getWeeklyTasksByMembersAndYearAllOrgs(
+  members: WeeklyMember[], year: number
+): Promise<WeeklyTask[]> {
+  if (!members.length) return [];
+  const snap = await getDocs(query(collection(db, COLLECTIONS.WEEKLY_TASKS), where('year', '==', year)));
+  const all = snap.docs.map(d => toWeeklyTask(d));
+  const teamAll = all.filter(t => !!t.teamOrgId);
+  // 팀 문서가 정본 — 같은 (조직,주차)를 팀 문서가 커버하면 레거시 개인문서는 제외(중복·오염 방지)
+  const covered = new Set(teamAll.map(t => `${t.organizationId}__${t.weekNumber}`));
+  const legacyAll = all.filter(t => !t.teamOrgId && !covered.has(`${t.organizationId}__${t.weekNumber}`));
+  const [teamDocs, legacyDocs] = await Promise.all([
+    applyViewScopeWeekly(teamAll),
+    applyViewScopeWeekly(legacyAll),
+  ]);
   return explodeTeamDocsToMembers(teamDocs, legacyDocs, members);
 }
 

@@ -71,7 +71,7 @@ function YearTransitionContent() {
 
   async function handleTransition(targetYear: number) {
     if (!userProfile) return;
-    if (!confirm(`연도를 ${currentSetting?.activeYear ?? activeYear}년에서 ${targetYear}년으로 전환하시겠습니까?\n\n전환 후 모든 사용자의 활성 연도가 ${targetYear}년으로 변경되며, 해당 연도의 평가기간이 없으면 기본값(1/1~12/31)으로 자동 생성됩니다.`)) return;
+    if (!confirm(`연도를 ${currentSetting?.activeYear ?? activeYear}년에서 ${targetYear}년으로 전환하시겠습니까?\n\n전환 후 모든 사용자의 활성 연도가 ${targetYear}년으로 변경되며, 해당 연도의 평가기간이 없으면 기본값(평가 제출 ${targetYear}.12.1 ~ ${targetYear + 1}.1.31)으로 자동 생성됩니다.\n\n※ 전환 전에 ${currentSetting?.activeYear ?? activeYear}년 '확정(잠금)'을 먼저 해두면, 이후 조직 개편이 지난 연도 이력에 섞이지 않습니다.`)) return;
 
     setSaving(true);
     try {
@@ -82,16 +82,18 @@ function YearTransitionContent() {
       const periodRef = doc(db, 'evaluationPeriods', `${targetYear}`);
       const snap = await getDoc(periodRef);
       if (!snap.exists()) {
+        // 평가 제출 기간 기본값 = 그해 12/1 ~ 익년 1/31(현지 시각). 전환 직후 바로 제출이 열리지 않도록 —
+        // 실제 일정은 HR 이 '평가기간 관리'에서 조정.
         await setDoc(periodRef, {
           year: targetYear,
-          startDate: Timestamp.fromDate(new Date(`${targetYear}-01-01`)),
-          endDate: Timestamp.fromDate(new Date(`${targetYear}-12-31`)),
+          startDate: Timestamp.fromDate(new Date(targetYear, 11, 1, 0, 0, 0)),
+          endDate: Timestamp.fromDate(new Date(targetYear + 1, 0, 31, 23, 59, 59)),
           isPublished: false,
           publishedAt: null,
           updatedBy: userProfile.id,
           updatedAt: serverTimestamp(),
         });
-        toast.success(`${targetYear}년으로 전환되었고, 평가기간이 새로 생성되었습니다.`);
+        toast.success(`${targetYear}년으로 전환되었고, 평가기간(제출 ${targetYear}.12.1~${targetYear + 1}.1.31)이 생성되었습니다. 필요 시 평가기간 관리에서 조정하세요.`);
       } else {
         toast.success(`${targetYear}년으로 연도가 전환되었습니다.`);
       }
@@ -228,7 +230,8 @@ function YearTransitionContent() {
             <li>연도 전환은 <strong>기본 표시 연도만 변경</strong>하며, 모든 연도의 데이터는 그대로 유지됩니다.</li>
             <li>인사평가가 익년 초까지 이어지는 경우, 전환 전 미리 입력된 새 연도 데이터도 영향 없이 보존됩니다.</li>
             <li>이전·이후 연도 데이터는 각 메뉴의 연도 탭에서 언제든지 조회 가능합니다.</li>
-            <li>새 연도 평가기간이 없는 경우 연도 전환 시 자동으로 1/1 ~ 12/31 기본값으로 생성됩니다. 필요 시 평가기간 관리에서 날짜를 조정하세요.</li>
+            <li>새 연도 평가기간이 없는 경우 연도 전환 시 평가 제출 기간이 <strong>그해 12/1 ~ 익년 1/31</strong> 기본값으로 생성됩니다(전환 직후 바로 제출이 열리지 않음). 필요 시 평가기간 관리에서 날짜를 조정하세요.</li>
+            <li><strong>권장 순서</strong>: 지난 연도 평가 마무리 → 지난 연도 <strong>확정(잠금)</strong> → 연도 전환 → 조직 개편. 잠금 시점의 조직도가 지난 연도 이력으로 보존됩니다.</li>
           </ul>
         </div>
 

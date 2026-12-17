@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx';
 import { getAllUsers, getOrganizations, getAttendancesByYear, upsertAttendance } from '@/lib/firestore';
 import { resolveUserByName } from '@/lib/excel-helpers';
 import { useAuth } from '@/contexts/AuthContext';
+import { useActiveYear } from '@/contexts/ActiveYearContext';
 import Header from '@/components/layout/Header';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,8 +14,6 @@ import AuthGuard from '@/components/layout/AuthGuard';
 import { Lock, Download, Upload, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { User, Organization, Attendance } from '@/types';
-
-const NOW_YEAR = new Date().getFullYear();
 
 export default function AttendancePage() {
   return (
@@ -26,7 +25,10 @@ export default function AttendancePage() {
 
 function AttendanceContent() {
   const { userProfile } = useAuth();
-  const [year, setYear] = useState(NOW_YEAR);
+  // 기본 연도 = 활성 연도(달력 연도 아님) — 1월에 지난 연도 근태를 올려도 그 해 평가에 반영되도록
+  const { activeYear, isYearLocked } = useActiveYear();
+  const [year, setYear] = useState(activeYear);
+  useEffect(() => { setYear(activeYear); }, [activeYear]);
   const [users, setUsers] = useState<User[]>([]);
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [att, setAtt] = useState<Record<string, Attendance>>({});
@@ -39,7 +41,8 @@ function AttendanceContent() {
   const [uploadResult, setUploadResult] = useState<{ success: number; failed: { row: number; reason: string }[] } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const isReadOnly = userProfile?.role === 'CEO';
+  const yearLocked = isYearLocked(year); // 확정(잠금)된 연도는 수정 불가
+  const isReadOnly = userProfile?.role === 'CEO' || yearLocked;
   const orgName = (id?: string) => orgs.find(o => o.id === id)?.name ?? '-';
 
   async function load() {
@@ -179,7 +182,9 @@ function AttendanceContent() {
         {isReadOnly && (
           <div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-700 shrink-0">
             <Lock className="h-4 w-4 shrink-0" />
-            최고관리자는 근태현황을 조회만 할 수 있습니다. 입력은 HR관리자 계정으로 로그인하세요.
+            {yearLocked
+              ? <><b>{year}년</b>은 확정된 연도입니다. 근태현황은 조회만 가능합니다.</>
+              : '최고관리자는 근태현황을 조회만 할 수 있습니다. 입력은 HR관리자 계정으로 로그인하세요.'}
           </div>
         )}
 
@@ -216,7 +221,7 @@ function AttendanceContent() {
         <div className="flex flex-wrap gap-2 items-center shrink-0">
           <select value={year} onChange={e => setYear(Number(e.target.value))}
             className="h-9 rounded-md border border-gray-200 bg-white px-3 text-sm">
-            {[NOW_YEAR, NOW_YEAR - 1, NOW_YEAR - 2].map(y => <option key={y} value={y}>{y}년</option>)}
+            {[activeYear, activeYear - 1, activeYear - 2].map(y => <option key={y} value={y}>{y}년</option>)}
           </select>
           <SearchInput placeholder="이름·이메일·소속 검색" value={search} onChange={setSearch} className="max-w-xs" />
           <span className="text-xs text-gray-400 ml-auto">총 {filtered.length}명</span>

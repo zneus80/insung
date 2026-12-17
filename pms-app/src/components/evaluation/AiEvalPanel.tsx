@@ -50,14 +50,17 @@ export default function AiEvalPanel({
   innovationsByMember, actor, scopeLabel, allOrgs, allScopeGoals, annualGoals,
 }: Props) {
   const [loading, setLoading] = useState(false);
-  const [elapsed, setElapsed] = useState(0); // 분석 경과 시간(초)
+  const [phase, setPhase] = useState(0); // 진행 단계(0~3)
+  const [streamItems, setStreamItems] = useState<import('@/lib/ai-eval').AiMemberSummary[]>([]); // 스트리밍 수신분(1위부터)
   const [result, setResult] = useState<import('@/lib/ai-eval').AiEvalResult | null>(null);
 
-  // 분석 중 경과 시간 카운트 — 10초 정도 걸리므로 진행 표시
+  // 진행 단계 라벨 — 경과 초 대신 '지금 무엇을 하는 중'인지 표현
+  const PHASES = ['데이터를 검색하는 중', '데이터를 요약해 비교하는 중', '데이터 분석을 더 고민하는 중', '결과를 출력하는 중'];
+  // 분석 중 단계 자동 진행(0→1→2). 첫 결과가 스트리밍되면 run() 에서 3(출력 중)으로 전환.
   useEffect(() => {
-    if (!loading) return;
-    setElapsed(0);
-    const t = setInterval(() => setElapsed(e => e + 1), 1000);
+    if (!loading) { setPhase(0); return; }
+    setPhase(0);
+    const t = setInterval(() => setPhase(p => (p < 2 ? p + 1 : p)), 3500);
     return () => clearInterval(t);
   }, [loading]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set()); // 펼친 멤버 — 기본 모두 닫힘
@@ -73,8 +76,9 @@ export default function AiEvalPanel({
     if (members.length === 0) return;
     setLoading(true);
     setResult(null);
+    setStreamItems([]);
     try {
-      const { summarizeAndRankMembers } = await import('@/lib/ai-eval');
+      const { summarizeAndRankMembersStream } = await import('@/lib/ai-eval');
       const input = members.map(m => {
         const ie = indivEvals[m.id];
         const mf = mentoringForms[m.id];
@@ -154,7 +158,11 @@ export default function AiEvalPanel({
         };
       });
       const annualContext = (allOrgs && annualGoals) ? buildAnnualGoalContext(annualGoals, allOrgs) : '';
-      const res = await summarizeAndRankMembers(input, annualContext);
+      // 스트리밍 — 1위부터 완성되는 순서대로 카드가 하나씩 나타남
+      const res = await summarizeAndRankMembersStream(input, annualContext, (item) => {
+        setPhase(3); // 결과 출력 중
+        setStreamItems(prev => prev.some(p => p.userId === item.userId) ? prev : [...prev, item]);
+      });
       setResult(res);
       setExpanded(new Set()); // 결과는 모두 닫힌 채로 시작
       // 거버넌스: AI 가 누구의 인사평가 데이터를 처리했는지 감사 기록
@@ -177,6 +185,13 @@ export default function AiEvalPanel({
     }
   }
 
+  // 표시 목록 — 최종 결과가 있으면 그것(권위), 없으면 스트리밍 수신분(1위부터). 모두 순위 오름차순.
+  const displayList: { s: import('@/lib/ai-eval').AiMemberSummary; rank?: number }[] = result
+    ? [...result.summaries]
+        .map(s => ({ s, rank: result.ranking.find(r => r.userId === s.userId)?.rank }))
+        .sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999))
+    : streamItems.map(s => ({ s, rank: s.rank }));
+
   return (
     <div className="rounded-xl border border-violet-200 bg-violet-50 p-4 space-y-3">
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -185,38 +200,34 @@ export default function AiEvalPanel({
             AI 성과 요약 · 참고 순위
             {scopeLabel && <span className="ml-1.5 text-xs font-normal text-violet-500">({scopeLabel} {members.length}명 일괄)</span>}
           </p>
-          <p className="text-xs text-violet-500">목표, 주간실적, 자기평가, 면담서를 AI가 요약합니다. AI는 실수할 수 있으며, 결과는 <b>참고용</b>이므로 최종 등급은 직접 결정하여야 합니다.</p>
+          <p className="text-xs text-violet-500">목표, 주간실적, 자기평가, 면담서를 AI가 요약합니다. AI는 실수할 수 있으며, 요약 시마다 결과가 일부 상이할 수 있습니다. 결과는 <b>참고용</b>이므로 최종등급은 평가자 본인이 직접 결정하여야 합니다.</p>
         </div>
         <Button size="sm" disabled={loading || members.length === 0}
           onClick={run}
           className="bg-violet-600 hover:bg-violet-700 shrink-0 gap-1.5">
           {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-          {loading ? `AI 분석 중… ${elapsed}초` : 'AI 요약 생성'}
+          {loading ? 'AI 분석 중…' : 'AI 요약 생성'}
         </Button>
       </div>
       {loading && (
         <div className="flex items-center gap-2 rounded-lg border border-violet-200 bg-white px-3 py-2 text-xs text-violet-600">
           <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-          <span>AI가 {members.length}명의 목표·주간실적·자기평가·면담서를 종합 분석하고 있습니다… <span className="font-semibold">{elapsed}초</span> (보통 10~20초 소요)</span>
+          <span>AI가 {members.length}명을 분석 중입니다 — <span className="font-semibold">{PHASES[phase]}<AnimatedDots /></span>{streamItems.length > 0 && <span className="text-violet-400"> ({streamItems.length}명 완료)</span>}</span>
         </div>
       )}
-      {result && (
+      {displayList.length > 0 && (
         <div className="space-y-2">
-          {result.ranking.length > 0 && (
+          {displayList.some(d => d.rank != null) && (
             <p className="text-sm text-violet-700">
-              <span className="font-semibold">참고 순위:</span> {result.ranking.map(r => nameOf(r.userId)).join(' · ')}
+              <span className="font-semibold">참고 순위:</span>{' '}
+              {displayList.filter(d => d.rank != null).map(d => nameOf(d.s.userId)).join(' · ')}
+              {loading && <span className="text-violet-400"> …</span>}
             </p>
           )}
-          {[...result.summaries].sort((a, b) => {
-            // 참고 순위 오름차순(1위 먼저) → 순위 없는 사람은 뒤로
-            const ra = result.ranking.find(r => r.userId === a.userId)?.rank ?? 999;
-            const rb = result.ranking.find(r => r.userId === b.userId)?.rank ?? 999;
-            return ra - rb;
-          }).map(s => {
-            const rank = result.ranking.find(r => r.userId === s.userId)?.rank;
+          {displayList.map(({ s, rank }) => {
             const isOpen = expanded.has(s.userId);
             return (
-              <div key={s.userId} className="rounded-lg bg-white border border-violet-100">
+              <div key={s.userId} className="rounded-lg bg-white border border-violet-100 animate-in fade-in slide-in-from-bottom-1 duration-300">
                 <button
                   type="button"
                   onClick={() => toggleExpanded(s.userId)}
@@ -240,9 +251,19 @@ export default function AiEvalPanel({
               </div>
             );
           })}
-          {result.disclaimer && <p className="text-[13px] text-gray-400">{result.disclaimer}</p>}
+          {result?.disclaimer && !loading && <p className="text-[13px] text-gray-400">{result.disclaimer}</p>}
         </div>
       )}
     </div>
   );
+}
+
+// 진행 단계 뒤에 붙는 애니메이션 점(…)
+function AnimatedDots() {
+  const [n, setN] = useState(1);
+  useEffect(() => {
+    const t = setInterval(() => setN(v => (v % 3) + 1), 450);
+    return () => clearInterval(t);
+  }, []);
+  return <span className="inline-block w-3 text-left">{'.'.repeat(n)}</span>;
 }

@@ -257,7 +257,7 @@ export async function POST(req: NextRequest) {
           type: 'WEEKLY_REPORT_READY',
           category: 'WEEKLY_TASK',
           title: '위클리 리포트',
-          message: `${t.year}년 ${t.week}주차 위클리 리포트가 준비되었습니다. 대시보드에서 확인하세요.`,
+          message: `${t.year}년 ${t.week}주차 위클리 리포트가 생성되었습니다.`,
           link: '/dashboard',
           read: false,
           createdAt: FieldValue.serverTimestamp(),

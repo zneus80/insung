@@ -22,11 +22,21 @@ export default function WeeklyTasksGrid({ tasks, year }: { tasks: WeeklyTask[]; 
 
   const open = openWeek !== null ? byWeek.get(openWeek) ?? null : null;
 
+  // 해당 연도의 ISO 주 수(52 또는 53 — 예: 2026년은 53주). 12/28 은 항상 그해 마지막 ISO 주에 속함.
+  const isoWeeksIn = (y: number) => {
+    const d = new Date(Date.UTC(y, 11, 28));
+    const dayNum = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+    return Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
+  };
+  const weekCount = Math.max(52, year ? isoWeeksIn(year) : 52, ...tasks.map(t => t.weekNumber || 0));
+
   return (
     <div>
       <div className="grid gap-1"
            style={{ gridTemplateColumns: 'repeat(13, minmax(0, 1fr))', maxWidth: '91rem' }}>
-        {Array.from({ length: 52 }, (_, i) => i + 1).map(w => {
+        {Array.from({ length: weekCount }, (_, i) => i + 1).map(w => {
           const t = byWeek.get(w);
           const hasData = !!t && ((t.hasDoneItems?.length ?? 0) + (t.willDoItems?.length ?? 0) + (t.summary?.length ?? 0)) > 0;
           const hasImportant = !!t && (t.hasDoneItems ?? []).some(i => i.important);

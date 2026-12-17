@@ -17,6 +17,7 @@ import {
   getAllGoalsByYear,
   getAllOrgAnnualGoals,
   listInnovationActivities,
+  listAllInnovationActivities,
 } from '@/lib/firestore';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import { useAuth } from '@/contexts/AuthContext';
@@ -26,7 +27,7 @@ import AuthGuard from '@/components/layout/AuthGuard';
 import { cn } from '@/lib/utils';
 import { compareOrgByDisplayOrder } from '@/lib/approval-filters';
 import { getPmIds, getPerformerIds } from '@/lib/innovation';
-import { ChevronDown, Lightbulb, FileText, Target, Lock, X } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Lightbulb, FileText, Target, Lock, X, Search } from 'lucide-react';
 import type {
   Organization, User, Goal, AnnualGoal, InnovationActivity,
 } from '@/types';
@@ -65,6 +66,14 @@ function Content({ embedded = false }: { embedded?: boolean }) {
   // 부문 카드에서 완료/추진중 클릭 시 뜨는 팝업(화면 스크롤 이동 없이 오버레이로 표시).
   const [popup, setPopup] = useState<{ label: string; cat: 'done' | 'ongoing'; goals: Goal[] } | null>(null);
   useEscToClose(!!popup, () => setPopup(null));
+  const [showInnovHistory, setShowInnovHistory] = useState(false); // 혁신활동 연도별 내역 팝업
+  // 전사 '완료 항목 있음' 신규 배지 — 입장 직전 '마지막 확인시각' 스냅샷(이번 방문 동안 유지). 사이드바가 입장 시 now 로 갱신.
+  const doneSeenAt = useMemo(() => {
+    if (typeof window === 'undefined' || !userProfile) return 0;
+    return Number(localStorage.getItem(`seenProgressDone_${userProfile.id}`) ?? 0);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userProfile?.id]);
+  const isNewDone = (g: Goal) => g.status === 'COMPLETED' && !!g.completedAt && g.completedAt.getTime() > doneSeenAt;
 
   useEffect(() => {
     setLoading(true);
@@ -188,6 +197,13 @@ function Content({ embedded = false }: { embedded?: boolean }) {
           <div className="flex items-center gap-2">
             <Lightbulb className="h-5 w-5 text-orange-500" />
             <h3 className="font-semibold text-gray-900">혁신활동</h3>
+            <button
+              onClick={() => setShowInnovHistory(true)}
+              title="연도별 추진 내역 보기"
+              className="ml-1 inline-flex items-center justify-center rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-orange-600 transition-colors"
+            >
+              <Search className="h-4 w-4" />
+            </button>
           </div>
 
           <div className="space-y-3">
@@ -265,11 +281,19 @@ function Content({ embedded = false }: { embedded?: boolean }) {
                 const divGoals = goalsForDivision(div.id);
                 const doneGoals = divGoals.filter(g => g.status === 'COMPLETED');
                 const ongoingGoals = divGoals.filter(g => g.status !== 'COMPLETED');
+                const newDoneCount = doneGoals.filter(isNewDone).length;
                 return (
-                  <div key={div.id} className="rounded-xl border bg-white overflow-hidden h-full flex flex-col">
+                  <div key={div.id} className={cn('rounded-xl border bg-white overflow-hidden h-full flex flex-col', newDoneCount > 0 && 'ring-2 ring-green-300')}>
                     {/* 상단: 부문명 + 조직목표 주제 */}
                     <div className="px-4 py-3 space-y-1">
-                      <p className="text-sm font-semibold text-gray-900 truncate">{div.name}</p>
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm font-semibold text-gray-900 truncate">{div.name}</p>
+                        {newDoneCount > 0 && (
+                          <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-green-100 px-2 py-0.5 text-[10px] font-bold text-green-700" title="확인하지 않은 새 완료 항목">
+                            <span className="h-1.5 w-1.5 rounded-full bg-green-500" />새 완료 {newDoneCount}
+                          </span>
+                        )}
+                      </div>
                       {subjects.map((s, idx) => (
                         <p key={idx} className="text-xs font-medium text-blue-800 leading-snug break-words">· {s}</p>
                       ))}
@@ -326,6 +350,158 @@ function Content({ embedded = false }: { embedded?: boolean }) {
           </div>
         </div>
       )}
+
+      {/* 혁신활동 연도별 추진 내역 팝업 — 혁신활동 관리와 동일 데이터(listInnovationActivities) 연결 */}
+      {showInnovHistory && (
+        <InnovationHistoryModal
+          activeYear={activeYear}
+          usersById={usersById}
+          revealConfidential={revealConfidential}
+          onClose={() => setShowInnovHistory(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+// ── 혁신활동 연도별 내역 모달 ──────────────────────────────
+function InnovationHistoryModal({
+  activeYear, usersById, revealConfidential, onClose,
+}: {
+  activeYear: number;
+  usersById: Map<string, User>;
+  revealConfidential: boolean;
+  onClose: () => void;
+}) {
+  const [allItems, setAllItems] = useState<InnovationActivity[] | null>(null); // 전체 연도(혁신활동 관리와 동일 소스)
+  const [year, setYear] = useState<number | null>(null);
+  const [winStart, setWinStart] = useState(0); // 연도 탭 3개년 창의 시작 인덱스
+  const [q, setQ] = useState('');
+  const PAGE = 3;
+  useEscToClose(true, onClose);
+
+  useEffect(() => {
+    let alive = true;
+    listAllInnovationActivities()
+      .then(list => { if (alive) setAllItems(list); })
+      .catch(() => { if (alive) setAllItems([]); });
+    return () => { alive = false; };
+  }, []);
+
+  const loading = allItems == null;
+  // 데이터가 존재하는 연도만 탭으로 — 최신순. 데이터 없으면 올해만.
+  const years = useMemo(() => {
+    const ys = [...new Set((allItems ?? []).map(i => i.year).filter((y): y is number => typeof y === 'number'))].sort((a, b) => b - a);
+    return ys.length ? ys : [activeYear];
+  }, [allItems, activeYear]);
+  // 기본 선택 = 올해(데이터 있으면) 아니면 가장 최근 연도. 창도 선택 연도가 보이는 3개년 블록으로.
+  useEffect(() => {
+    if (year == null && years.length) {
+      const def = years.includes(activeYear) ? activeYear : years[0];
+      setYear(def);
+      setWinStart(Math.floor(years.indexOf(def) / PAGE) * PAGE);
+    }
+  }, [years, year, activeYear]);
+
+  const curYear = year ?? activeYear;
+  const query = q.trim().toLowerCase();
+  const matchTitle = (it: InnovationActivity) => {
+    if (!query) return true;
+    const name = (it.isConfidential && !revealConfidential) ? 'CONFIDENTIAL' : it.name; // 대내외비는 표시명 기준(원제목 미노출)
+    return (name ?? '').toLowerCase().includes(query);
+  };
+  const list = (allItems ?? []).filter(i => i.year === curYear && matchTitle(i));
+  const sp = list.filter(i => i.type === 'SMART_PROJECT');
+  const tds = list.filter(i => i.type === 'TDS');
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] overflow-hidden flex flex-col" onClick={e => e.stopPropagation()}>
+        <div className="px-5 py-3.5 border-b flex items-center justify-between shrink-0">
+          <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
+            <Lightbulb className="h-4 w-4 text-orange-500" /> 혁신활동 추진 내역
+          </h2>
+          <button onClick={onClose} className="rounded-lg p-1.5 hover:bg-gray-100 text-gray-500"><X className="h-4 w-4" /></button>
+        </div>
+        {/* 연도 탭 — 3개년씩 창으로, 양쪽 화살표로 이동(한 번에 3개년) */}
+        <div className="flex items-center gap-2 px-5 py-2.5 border-b bg-gray-50 shrink-0">
+          <button
+            disabled={winStart === 0}
+            onClick={() => setWinStart(s => Math.max(0, s - PAGE))}
+            title="최근 연도"
+            className="shrink-0 rounded-lg p-1 text-gray-500 hover:bg-gray-200 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <div className="flex items-center gap-2 flex-1 justify-center">
+            {years.slice(winStart, winStart + PAGE).map(y => (
+              <button key={y} onClick={() => setYear(y)}
+                className={cn('px-3 py-1 rounded-full text-xs font-medium transition-colors',
+                  curYear === y ? 'bg-blue-600 text-white' : 'bg-white border border-gray-200 text-gray-500 hover:border-gray-300')}>
+                {y}년
+              </button>
+            ))}
+          </div>
+          <button
+            disabled={winStart + PAGE >= years.length}
+            onClick={() => setWinStart(s => Math.min(Math.max(0, Math.floor((years.length - 1) / PAGE) * PAGE), s + PAGE))}
+            title="이전 연도"
+            className="shrink-0 rounded-lg p-1 text-gray-500 hover:bg-gray-200 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+        {/* 제목 검색 */}
+        <div className="px-5 py-2.5 border-b shrink-0">
+          <div className="relative">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-gray-400" />
+            <input
+              value={q}
+              onChange={e => setQ(e.target.value)}
+              placeholder="제목 검색"
+              className="w-full rounded-lg border border-gray-200 bg-white pl-8 pr-8 py-1.5 text-sm placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-300"
+            />
+            {q && (
+              <button onClick={() => setQ('')} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-gray-400 hover:text-gray-600">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {loading ? (
+            <div className="space-y-2">{[1, 2, 3].map(i => <div key={i} className="h-10 animate-pulse rounded-lg bg-gray-100" />)}</div>
+          ) : (
+            <>
+              {/* 스마트 프로젝트 */}
+              <div>
+                <div className="flex items-center gap-1.5 mb-1.5 px-1">
+                  <span className="text-xs font-semibold text-orange-700">스마트 프로젝트</span>
+                  <span className="text-[11px] text-orange-400">{sp.length}건</span>
+                </div>
+                <div className="rounded-lg border divide-y overflow-hidden">
+                  {sp.length === 0
+                    ? <p className="px-4 py-5 text-center text-xs text-gray-400">{query ? '검색 결과가 없습니다.' : '등록된 항목이 없습니다.'}</p>
+                    : sp.map(it => <InnovationRow key={it.id} item={it} usersById={usersById} revealConfidential={revealConfidential} />)}
+                </div>
+              </div>
+              {/* TDS */}
+              <div>
+                <div className="flex items-center gap-1.5 mb-1.5 px-1">
+                  <FileText className="h-3.5 w-3.5 text-purple-600" />
+                  <span className="text-xs font-semibold text-purple-700">TDS</span>
+                  <span className="text-[11px] text-purple-400">{tds.length}건</span>
+                </div>
+                <div className="rounded-lg border divide-y overflow-hidden">
+                  {tds.length === 0
+                    ? <p className="px-4 py-5 text-center text-xs text-gray-400">{query ? '검색 결과가 없습니다.' : '등록된 항목이 없습니다.'}</p>
+                    : tds.map(it => <InnovationRow key={it.id} item={it} usersById={usersById} revealConfidential={revealConfidential} />)}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

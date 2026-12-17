@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
+import { useActiveYear } from '@/contexts/ActiveYearContext';
 import AuthGuard from '@/components/layout/AuthGuard';
 import Header from '@/components/layout/Header';
 import { Button } from '@/components/ui/button';
@@ -27,8 +28,6 @@ import { cn } from '@/lib/utils';
 import MarkdownLite from '@/components/ui/MarkdownLite';
 import type { Goal, IndividualEvaluation, SelfEvaluation, MentoringForm, WeeklyTask, SimpleTaskItem, InnovationActivity, Award, Attendance, OrganizationEvaluation } from '@/types';
 
-const NOW_YEAR = new Date().getFullYear();
-const YEAR_OPTIONS: (number | 'all')[] = [NOW_YEAR, NOW_YEAR - 1, NOW_YEAR - 2, 'all'];
 
 const EXAMPLES = [
   '회사 내 직무별 JD(직무기술서)를 만들어줘.',
@@ -47,7 +46,10 @@ export default function AiAssistantPage() {
 
 function AssistantContent() {
   const { userProfile } = useAuth();
-  const [year, setYear] = useState<number | 'all'>(NOW_YEAR);
+  // 연도 기준 = 활성 연도(달력 연도 아님) — 1월 전환 전에도 '전체 누적'이 지난 3개 평가연도를 가리키도록
+  const { activeYear: NOW_YEAR } = useActiveYear();
+  const YEAR_OPTIONS: (number | 'all')[] = [NOW_YEAR, NOW_YEAR - 1, NOW_YEAR - 2, 'all'];
+  const [year, setYear] = useState<number | 'all'>('all'); // 챗봇 기본 = 전체 누적(최근 3년) — 성과요약(당해년도)과 달리 전체 데이터 종합
   const [dossier, setDossier] = useState<string | null>(null);
   const [dossierYear, setDossierYear] = useState<number | 'all' | null>(null);
   const [memberCount, setMemberCount] = useState(0);

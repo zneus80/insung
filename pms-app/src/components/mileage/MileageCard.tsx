@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { Trophy } from 'lucide-react';
 import { getTier, getTierProgress, getPointsToNextTier } from '@/lib/mileage-tier';
 import { cn } from '@/lib/utils';
 import MileageTop10Modal from './MileageTop10Modal';
@@ -8,21 +9,6 @@ import MileageTop10Modal from './MileageTop10Modal';
 interface MileageCardProps {
   points: number;
   className?: string;
-}
-
-// 시상식 포디움 아이콘 — 2·1·3 블록(은·금·동) + 1위 위 별. Top 10 팝업 버튼용.
-function PodiumIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" className={className} fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-      <path d="M12 2.5l1.1 2.3 2.5.3-1.8 1.7.5 2.5-2.3-1.2-2.3 1.2.5-2.5L8.4 5.1l2.5-.3L12 2.5z" fill="#f59e0b" />
-      <rect x="2.5" y="13" width="6" height="8.5" rx="1" fill="#cbd5e1" />
-      <rect x="9" y="9.5" width="6" height="12" rx="1" fill="#fbbf24" />
-      <rect x="15.5" y="15" width="6" height="6.5" rx="1" fill="#f0a675" />
-      <text x="5.5" y="19" textAnchor="middle" fontSize="4.5" fontWeight="bold" fill="#475569">2</text>
-      <text x="12" y="17" textAnchor="middle" fontSize="5" fontWeight="bold" fill="#92400e">1</text>
-      <text x="18.5" y="20" textAnchor="middle" fontSize="4.5" fontWeight="bold" fill="#9a3412">3</text>
-    </svg>
-  );
 }
 
 // v0.75: 대시보드 마일리지 표시는 필수사항인 총 마일리지 점수만 표시.
@@ -49,14 +35,15 @@ export default function MileageCard({ points, className }: MileageCardProps) {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {/* 시상식 포디움 버튼 — 마일리지 Top 10 팝업 */}
+          {/* TOP 10 버튼 — 카드 톤에 맞춘 차분한 흰색 칩 (마일리지 Top 10 팝업) */}
           <button
             type="button"
             onClick={() => setShowTop10(true)}
             title="마일리지 TOP 10 보기"
-            className="shrink-0 rounded-lg bg-white/70 hover:bg-white p-1.5 ring-1 ring-black/5 transition-colors cursor-pointer"
+            className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-white/70 hover:bg-white px-2 py-1 text-[11px] font-semibold text-gray-500 ring-1 ring-black/5 transition-colors cursor-pointer"
           >
-            <PodiumIcon className="h-7 w-7" />
+            <Trophy className="h-3.5 w-3.5 text-amber-500" />
+            TOP 10
           </button>
           <div className="text-right">
             <p className={`text-3xl font-bold ${tier.color}`}>

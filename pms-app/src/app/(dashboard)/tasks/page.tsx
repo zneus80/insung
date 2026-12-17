@@ -23,12 +23,11 @@ import Header from '@/components/layout/Header';
 import { Button } from '@/components/ui/button';
 import { cn, shiftEnterSubmit } from '@/lib/utils';
 import {
-  ChevronLeft, ChevronRight, Plus, Trash2, Pencil, Star, Printer, Save, Lock, ChevronUp, ChevronDown, Info,
+  ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Plus, Trash2, Pencil, Star, Printer, Save, Lock, ChevronUp, ChevronDown, Info,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { findDescendantIds } from '@/components/goals/OrgGoalTree';
 import { getMyScopeOrgIds } from '@/lib/approval-filters';
-import { notifyWeeklyTaskExecutive } from '@/lib/eval-notifications';
 import type {
   WeeklyTask, SimpleTaskItem, LeadCommentEntry, User, Organization, Goal,
 } from '@/types';
@@ -74,9 +73,23 @@ function nextWeek(year: number, week: number) {
   if (week >= l.week) return { year: year + 1, week: 1 };
   return { year, week: week + 1 };
 }
+// n주 점프(연·주 경계 안전) — '«' / '»' 네비게이션용
+function jumpWeeks(year: number, week: number, delta: number) {
+  let cur = { year, week };
+  const step = delta < 0 ? prevWeek : nextWeek;
+  for (let i = 0; i < Math.abs(delta); i++) cur = step(cur.year, cur.week);
+  return cur;
+}
 
 // ── 빈 간단 아이템 ─────────────────────────────────────────
 const EMPTY_SIMPLE = (): Omit<SimpleTaskItem, 'id'> => ({ title: '', content: '' });
+// 목표 연결 해제 — 연도 활성 전 주차(예: 전환 전 2027년 1월)는 일반업무만 다루므로 goalId·참여인원 제거
+const asGeneral = (i: SimpleTaskItem): SimpleTaskItem => {
+  const c = { ...i };
+  delete c.goalId;
+  delete c.participantIds;
+  return c;
+};
 
 // ── 메인 라우터 ────────────────────────────────────────────
 export default function TasksPage() {
@@ -165,6 +178,8 @@ function MemberTasksPage() {
           isCurrentWeek={isCurrentWeek} saveStatus="idle"
           onPrev={() => { const p = prevWeek(year, week); setYear(p.year); setWeek(p.week); }}
           onNext={() => { const n = nextWeek(year, week); setYear(n.year); setWeek(n.week); }}
+          onPrev5={() => { const p = jumpWeeks(year, week, -5); setYear(p.year); setWeek(p.week); }}
+          onNext5={() => { const n = jumpWeeks(year, week, 5); setYear(n.year); setWeek(n.week); }}
           onToday={() => { setYear(today.year); setWeek(today.week); }}
           onSelect={(y, w) => { setYear(y); setWeek(w); }}
         />
@@ -346,10 +361,11 @@ function WeekCalendar({ year, week, onSelect, onClose }: {
 }
 
 // ── 주차 네비게이터 ────────────────────────────────────────
-function WeekNav({ year, week, start, end, isCurrentWeek, saveStatus, onPrev, onNext, onToday, onSelect }: {
+function WeekNav({ year, week, start, end, isCurrentWeek, saveStatus, onPrev, onNext, onPrev5, onNext5, onToday, onSelect }: {
   year: number; week: number; start: Date; end: Date;
   isCurrentWeek: boolean; saveStatus: 'idle' | 'saving' | 'saved';
   onPrev: () => void; onNext: () => void; onToday: () => void;
+  onPrev5: () => void; onNext5: () => void;
   onSelect: (y: number, w: number) => void;
 }) {
   const [calOpen, setCalOpen] = useState(false);
@@ -357,7 +373,10 @@ function WeekNav({ year, week, start, end, isCurrentWeek, saveStatus, onPrev, on
   return (
     <div className="flex items-center gap-3 flex-wrap">
       <div className="relative flex items-center rounded-xl border bg-white shadow-sm overflow-visible">
-        <button onClick={onPrev} className="px-3 py-2 hover:bg-gray-50 border-r rounded-l-xl transition-colors">
+        <button onClick={onPrev5} title="5주 이전" className="px-2.5 py-2 hover:bg-gray-50 border-r rounded-l-xl transition-colors">
+          <ChevronsLeft className="h-4 w-4 text-gray-500" />
+        </button>
+        <button onClick={onPrev} title="이전 주" className="px-2.5 py-2 hover:bg-gray-50 border-r transition-colors">
           <ChevronLeft className="h-4 w-4 text-gray-500" />
         </button>
         <button
@@ -367,8 +386,11 @@ function WeekNav({ year, week, start, end, isCurrentWeek, saveStatus, onPrev, on
           {year}년 {week}주차&nbsp;
           <span className="font-normal text-gray-500">({fmtDate(start)} ~ {fmtDate(end)})</span>
         </button>
-        <button onClick={onNext} className="px-3 py-2 hover:bg-gray-50 border-l rounded-r-xl transition-colors">
+        <button onClick={onNext} title="다음 주" className="px-2.5 py-2 hover:bg-gray-50 border-l transition-colors">
           <ChevronRight className="h-4 w-4 text-gray-500" />
+        </button>
+        <button onClick={onNext5} title="5주 이후" className="px-2.5 py-2 hover:bg-gray-50 border-l rounded-r-xl transition-colors">
+          <ChevronsRight className="h-4 w-4 text-gray-500" />
         </button>
 
         {calOpen && (
@@ -502,6 +524,9 @@ function CollabTFSection({ year, week, weekStart, weekEnd, currentUser, myOrgId,
   year: number; week: number; weekStart: Date; weekEnd: Date;
   currentUser: { id: string; name: string }; myOrgId: string; locked: boolean;
 }) {
+  // 연도 활성 전(연도 전환 전 1월) — 핵심업무(목표) 미표시
+  const { activeYear } = useActiveYear();
+  const preActive = year > activeYear;
   const [goals, setGoals] = useState<Goal[]>([]);
   const [docs, setDocs] = useState<Record<string, WeeklyTask | null>>({});
   const [orgNames, setOrgNames] = useState<Record<string, string>>({});
@@ -513,6 +538,7 @@ function CollabTFSection({ year, week, weekStart, weekEnd, currentUser, myOrgId,
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      if (preActive) { setGoals([]); setDocs({}); return; }
       const all = await getGoalsByUser(currentUser.id, year);
       // 다른 팀 소유 + 본인이 공동수행자. 완료 목표는 '완료한 주차'까지만 표시(핵심업무 블록과 동일).
       const viewedKey = year * 100 + week;
@@ -540,7 +566,7 @@ function CollabTFSection({ year, week, weekStart, weekEnd, currentUser, myOrgId,
         setOrgNames(nm);
       }
     } finally { setLoading(false); }
-  }, [currentUser.id, year, week, myOrgId]);
+  }, [currentUser.id, year, preActive, week, myOrgId]);
   useEffect(() => { load(); }, [load]);
 
   if (loading || goals.length === 0) return null;
@@ -664,13 +690,14 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const carriedRef = useRef(false);
-  // 명시적 저장 시 임원 알림 — 세션·주차별 1회만(연타 스팸 방지)
-  const execNotifiedRef = useRef<Set<string>>(new Set());
   const gpRef = useRef(goalProgress);
   useEffect(() => { gpRef.current = goalProgress; }, [goalProgress]);
 
-  const { isYearLocked } = useActiveYear();
+  const { isYearLocked, activeYear, loading: yearLoading } = useActiveYear();
   const yearLocked = isYearLocked(year);   // 확정 연도 — 코멘트 포함 모든 쓰기 차단
+  // 연도 활성 전 — 주간보고 주차(ISO 연도)가 활성 연도보다 앞서면(예: 2027년 1월, 평가 마무리·연도 전환 전)
+  // 핵심업무(목표)는 표시·연동하지 않고 일반업무만 입력. 지난 연도 목표가 평가 중에 바뀌지 않도록.
+  const preActive = year > activeYear;
   const { start, end } = getWeekRange(year, week);
   // 작성 마감 = 익주 월요일 23:59:59 → 다음 주 화요일 0시(= start+8일)부터 본문 잠금.
   const lockAt = new Date(start); lockAt.setDate(start.getDate() + 8); lockAt.setHours(0, 0, 0, 0);
@@ -690,6 +717,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   useEffect(() => {
     let alive = true;
     setActiveGoals([]);
+    if (preActive) return () => { alive = false; }; // 활성 전 연도 — 목표 미표시
     getGoalsByOrganization(orgId, year)
       // 진행 목표 + 완료 목표(완료 주차까지만 표시하기 위해 포함) — 주차별 가시성은 renderSection 에서 필터
       // organizationId 일치만: 공동과제(relatedOrgIds)로 다른 팀 목표가 잡혀 부모/타 팀 폼에 중복되는 것 방지
@@ -702,7 +730,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
       })
       .catch(() => {});
     return () => { alive = false; };
-  }, [orgId, year]);
+  }, [orgId, year, preActive]);
 
   // 참여인원 표시·선택용 사용자명 맵 (핵심업무 실적 참여자) — 1회 로드
   useEffect(() => {
@@ -759,12 +787,15 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
         setHasDoneItems([]); setWillDoItems([]); setGoalProgress({}); setLeadComments([]);
         setLoading(false);
         // 문서 없음 — 편집 가능 시 1회 자동 이월(지난 주 계획 → 이번 주 실적)
-        if (editable && !carriedRef.current) {
+        // 활성 연도 로딩 전에는 이월하지 않음(활성 전 연도 판정이 확정된 뒤 목표 연결 해제 여부 결정)
+        if (editable && !yearLoading && !carriedRef.current) {
           carriedRef.current = true;
           try {
             const prev = prevWeek(year, week);
             const prevWt = await getTeamWeeklyTask(orgId, prev.year, prev.week);
-            const carried: SimpleTaskItem[] = (prevWt?.willDoItems ?? []).map(i => ({ ...i, id: crypto.randomUUID(), carriedFromId: i.id }));
+            const carried: SimpleTaskItem[] = (prevWt?.willDoItems ?? [])
+              .map(i => ({ ...i, id: crypto.randomUUID(), carriedFromId: i.id }))
+              .map(i => (preActive ? asGeneral(i) : i)); // 활성 전 연도로 이월 시 목표 연결 해제
             if (carried.length > 0) {
               await upsertTeamWeeklyTask(orgId, year, week, start, end, carried, [], {});
               toast.success(`지난 주 계획 ${carried.length}개를 이번 주 실적으로 불러왔습니다.`);
@@ -775,18 +806,20 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
     });
     return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orgId, year, week, editable]);
+  }, [orgId, year, week, editable, yearLoading, preActive]);
 
   const saveBody = useCallback((hd: SimpleTaskItem[], wd: SimpleTaskItem[], gp?: Record<string, number>, syncGoals = false) => {
     if (timerRef.current) clearTimeout(timerRef.current);
     setSaveStatus('saving');
     timerRef.current = setTimeout(async () => {
       try {
-        const gpEff = gp ?? gpRef.current;
+        // 연도 활성 전 주차 — 일반업무만 저장(목표 연결 해제)·목표연동 안 함
+        if (preActive) { hd = hd.map(asGeneral); wd = wd.map(asGeneral); }
+        const gpEff = preActive ? {} : (gp ?? gpRef.current);
         await upsertTeamWeeklyTask(orgId, year, week, start, end, hd, wd, gpEff);
         // 핵심목표 연동 — '저장·목표연동' 버튼으로 수동 실행 시에만.
         // 진행률을 바꾼 목표 + 이번 주 진행사항(Has Done)이 있는 목표를 모두 연동(진행사항만 입력해도 골카드에 반영).
-        if (syncGoals) {
+        if (syncGoals && !preActive) {
           const goalComments: Record<string, string> = {};
           const noteGoalIds = new Set(hd.filter(i => i.goalId).map(i => i.goalId as string));
           for (const gid of new Set<string>([...Object.keys(gpEff ?? {}), ...noteGoalIds])) {
@@ -809,7 +842,9 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
           const nextWt = await getTeamWeeklyTask(orgId, nxt.year, nxt.week);
           if (nextWt) {
             const nxtKept = (nextWt.hasDoneItems ?? []).filter(i => !i.carriedFromId);
-            const nxtCarried: SimpleTaskItem[] = wd.map(i => ({ ...i, id: crypto.randomUUID(), carriedFromId: i.id }));
+            const nxtCarried: SimpleTaskItem[] = wd
+              .map(i => ({ ...i, id: crypto.randomUUID(), carriedFromId: i.id }))
+              .map(i => (nxt.year > activeYear ? asGeneral(i) : i)); // 다음 주가 활성 전 연도면 목표 연결 해제
             const merged = [...nxtCarried, ...nxtKept];
             const prevHD = nextWt.hasDoneItems ?? [];
             const same = prevHD.length === merged.length && prevHD.every((p, idx) =>
@@ -821,27 +856,13 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
             }
           }
         } catch (e) { console.error('[차주 동기화] 실패:', e); }
-        // 명시적 '저장 · 목표연동' 시 — 해당 조직 임원에게 주간보고 저장 알림 (세션·주차별 1회)
-        if (syncGoals) {
-          const key = `${orgId}-${year}-${week}`;
-          if (!execNotifiedRef.current.has(key)) {
-            execNotifiedRef.current.add(key);
-            try {
-              const [allOrgs, allUsers] = await Promise.all([getOrganizations(), getAllUsers()]);
-              const orgName = allOrgs.find(o => o.id === orgId)?.name;
-              await notifyWeeklyTaskExecutive({
-                orgId, orgName, fromUserId: currentUser.id, fromUserName: currentUser.name,
-                year, week, allOrgs, allUsers,
-              });
-            } catch (e) { console.error('[주간보고 임원알림] 실패:', e); execNotifiedRef.current.delete(key); }
-          }
-        }
+        // (알림 정책 v2) 주간보고 저장 시 임원 알림 제거 — 임원은 '위클리 리포트 생성' 알림으로 일원화.
         setSaveStatus('saved');
         setTimeout(() => setSaveStatus('idle'), 2000);
       } catch { setSaveStatus('idle'); }
     }, 600);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orgId, year, week, currentUser.id]);
+  }, [orgId, year, week, currentUser.id, preActive, activeYear]);
 
   function editing(section: 'hd' | 'wd', id: string) { return editingKey === `${section}-${id}`; }
   function openNew(section: 'hd' | 'wd', goalId?: string) {
@@ -994,7 +1015,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   }
 
   function generalBlock(section: 'hd' | 'wd', items: SimpleTaskItem[], isGreen: boolean) {
-    const general = items.filter(i => !i.goalId);
+    const general = preActive ? items : items.filter(i => !i.goalId); // 활성 전 주차: 전부 일반업무로 표시
     return (
       <div>
         <div className="px-4 py-1.5 bg-gray-100/70 border-b text-[11px] font-bold text-gray-600">일반업무</div>
@@ -1216,7 +1237,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
         </span>
         {editable && !isBodyLocked && (
           <Button size="sm" onClick={() => saveBody(hasDoneItems, willDoItems, goalProgress, true)} className="gap-1.5 shrink-0">
-            <Save className="h-4 w-4" /> 저장 · 목표연동
+            <Save className="h-4 w-4" /> {preActive ? '저장' : '저장 · 목표연동'}
           </Button>
         )}
         <Button variant="outline" size="sm" onClick={handlePrint} className="gap-1.5 shrink-0">
@@ -1227,6 +1248,16 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
       {editable && new Date() >= lockAt && !isBetaPastEditOpen() && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-700">
           작성 마감(익주 월요일)이 지나 본문(실적/계획)은 읽기 전용입니다. 코멘트는 계속 가능합니다.
+        </div>
+      )}
+
+      {preActive && !yearLoading && (
+        <div className="flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-700">
+          <Info className="h-4 w-4 shrink-0 mt-0.5 text-blue-500" />
+          <span>
+            <b>{year}년은 아직 활성화 전입니다.</b> 지난 연도 평가 마무리 후 연도가 전환되면 {year}년 핵심업무(목표)가 표시됩니다.
+            지금은 <b>일반업무만</b> 입력할 수 있습니다.
+          </span>
         </div>
       )}
 
@@ -1389,8 +1420,10 @@ function ScopeTeamsView({ year, week, teams, orgs, currentUser, currentUserRole,
 function OrgTasksView({ allOrgs: isAllOrgs }: { allOrgs: boolean }) {
   const { userProfile } = useAuth();
   const today = getISOWeek(new Date());
-  const [year, setYear] = useState(today.year);
-  const [week, setWeek] = useState(today.week);
+  // 임원·CEO 기본 = 전주(지난 주 보고를 검토하는 용도 — 이번 주는 아직 작성 중). '이번 주' 버튼으로 현재 주 이동.
+  const defaultWk = prevWeek(today.year, today.week);
+  const [year, setYear] = useState(defaultWk.year);
+  const [week, setWeek] = useState(defaultWk.week);
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1465,6 +1498,8 @@ function OrgTasksView({ allOrgs: isAllOrgs }: { allOrgs: boolean }) {
           isCurrentWeek={isCurrentWeek} saveStatus="idle"
           onPrev={() => { const p = prevWeek(year, week); setYear(p.year); setWeek(p.week); }}
           onNext={() => { const n = nextWeek(year, week); setYear(n.year); setWeek(n.week); }}
+          onPrev5={() => { const p = jumpWeeks(year, week, -5); setYear(p.year); setWeek(p.week); }}
+          onNext5={() => { const n = jumpWeeks(year, week, 5); setYear(n.year); setWeek(n.week); }}
           onToday={() => { setYear(today.year); setWeek(today.week); }}
           onSelect={(y, w) => { setYear(y); setWeek(w); }}
         />

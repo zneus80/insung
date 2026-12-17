@@ -13,9 +13,9 @@ import app from './firebase';
  */
 
 // 모델명 — 단일 상수로 관리(교체 시 이 줄만 변경).
-//  · gemini-2.5-flash: GA(정식). 은퇴 예정 2026-10-16 → 그 전에 교체 필요.
-//  · 차세대 후보 gemini-3-flash 는 현재 '공개 미리보기'라 운영 적용 보류(GA 후 교체).
-//  · 종료된 gemini-2.0 계열(2026-06-01 종료)은 사용하지 않음.
+//  · gemini-2.5-flash: 공식 은퇴일(2026-10-20)이 지났으나 2026-12-17 현재 us-central1 에서 서빙 중(실호출 확인).
+//  · 3세대 이전 보류 사유: gemini-3.8-flash 등 3.x 는 'global' 리전 전용 → 개인정보처리방침 제8조(국외이전 리전
+//    "미국(us-central1)") 개정이 선행돼야 함. 이전 시: location 'global', thinkingBudget→thinkingLevel(LOW/MEDIUM/HIGH, MINIMAL 미지원).
 const MODEL = 'gemini-2.5-flash';
 
 let _model: GenerativeModel | null = null;
@@ -74,6 +74,7 @@ export interface AiMemberInput {
 
 export interface AiMemberSummary {
   userId: string;
+  rank?: number;               // 참고순위(1=최상위) — 스트리밍 시 요약에 포함돼 1위부터 순차 표시
   summary: string;             // 한 문단 성과 요약
   strengths: string[];
   issues: string[];
@@ -229,10 +230,11 @@ function buildPrompt(members: AiMemberInput[], criteria: string[] = SHARED_EVAL_
     '- ranking 은 1위(최상위)부터 오름차순으로 모든 구성원에게 빠짐없이 부여하세요. 성과가 실질적으로 대등하면 같은 순위(동순위)를 줘도 됩니다 — 억지로 우열을 가르지 마세요. (동순위 뒤 순위는 1,1,3 처럼 인원수만큼 건너뛰어 표기)',
     '- 순위는 오직 성과 데이터(핵심목표 임팩트·갯수·진행률·주간실적)로만 매기세요. 자기평가 점수의 높낮이는 순위 기준이 아닙니다. 직책·직급·입사일·나이 등 비성과 요소로 정렬하지 마세요. 추천 등급(suggestedGrade)이 같아도 분명한 성과 차이가 있으면 성과로 우열을 가리되, 실질적으로 대등하면 동순위를 허용합니다.',
     '- 반드시 아래 JSON 스키마로만 응답하세요(설명 텍스트 없이).',
+    '- ★ summaries 배열은 반드시 참고순위(rank) 오름차순 — 즉 1위부터 순서대로 — 정렬해 출력하세요. 순위가 확정된 사람부터 앞에서 차례로 작성합니다.',
+    '- rank: 1=최상위(최우수). 분명한 성과 차이가 있으면 순위를 가르고, 실질적으로 대등하면 동순위(같은 rank)를 허용합니다.',
     '',
     'JSON 스키마:',
-    '{"summaries":[{"idx":0,"summary":"2~3문장","strengths":["..."],"issues":["..."],"suggestedGrade":"A|B|C|D|E","mentoringSummary":"육성면담서 요약 1~2문장"}],',
-    ' "ranking":[{"idx":0,"rank":1,"reason":"근거 한 문장(목표의 조직 임팩트 우선, 비슷하면 완료 실적으로 세분)"}],',
+    '{"summaries":[{"idx":0,"rank":1,"summary":"2~3문장","strengths":["..."],"issues":["..."],"suggestedGrade":"A|B|C|D|E","mentoringSummary":"육성면담서 요약 1~2문장"}],',
     ' "disclaimer":"본 결과는 AI 참고 자료이며 최종 평가는 평가권자가 결정합니다."}',
     '',
     ...(annualContext ? ['', '회사·조직 연간목표(B⑤ 정렬 가·감점 근거 — 개인 핵심목표와 비교):', annualContext] : []),
@@ -244,6 +246,85 @@ function buildPrompt(members: AiMemberInput[], criteria: string[] = SHARED_EVAL_
   ].join('\n');
 }
 
+// 요약 항목 1건(JSON 객체)을 AiMemberSummary 로 매핑 — idx → userId 복원. 잘못된 idx 면 null.
+function mapSummaryObj(o: { idx: number; rank?: number; summary?: string; strengths?: string[]; issues?: string[]; suggestedGrade?: string; mentoringSummary?: string }, members: AiMemberInput[]): AiMemberSummary | null {
+  const mem = members[o.idx];
+  if (!mem) return null;
+  return {
+    userId: mem.userId,
+    rank: typeof o.rank === 'number' ? o.rank : undefined,
+    summary: o.summary ?? '',
+    strengths: o.strengths ?? [],
+    issues: o.issues ?? [],
+    suggestedGrade: o.suggestedGrade,
+    mentoringSummary: o.mentoringSummary,
+  };
+}
+
+// 추천등급 심각도(낮을수록 우수) — 순위-등급 단조 일관성 보정용
+const GRADE_SEV: Record<string, number> = { A: 0, B: 1, C: 2, D: 3, E: 4 };
+const GRADE_CHR = ['A', 'B', 'C', 'D', 'E'];
+/**
+ * 순위-등급 단조 일관성 보정 — 순위 오름차순으로 갈수록 추천등급이 '더 좋아질 수 없게' 클램프.
+ * (예: 6위 D인데 7위 C → 7위를 D로 내림). 등급은 참고용이며, 더 좋게는 절대 바꾸지 않고
+ * 상위 순위자보다 좋을 수 없도록 하한만 맞춘다. 동순위(같은 rank)끼리는 서로 내리지 않는다.
+ */
+function enforceGradeRankConsistency(summaries: AiMemberSummary[]): void {
+  const ordered = summaries.filter(s => typeof s.rank === 'number').sort((a, b) => (a.rank as number) - (b.rank as number));
+  let worst = -1;        // 지금까지(상위 순위) 등급 중 가장 낮은(나쁜) 심각도
+  let worstRank = -1;    // 그 심각도가 확정된 순위 — 동순위는 서로 클램프하지 않도록
+  for (const s of ordered) {
+    const sev = s.suggestedGrade ? GRADE_SEV[s.suggestedGrade] : undefined;
+    if (sev == null) continue;
+    // 상위(더 높은) 순위자의 최저 등급보다 좋을 수 없음. 단, 같은 순위면 그 제약을 적용하지 않음.
+    const floor = (worstRank >= 0 && (s.rank as number) > worstRank) ? worst : -1;
+    const eff = Math.max(sev, floor);
+    s.suggestedGrade = GRADE_CHR[eff];
+    if (eff > worst) { worst = eff; worstRank = s.rank as number; }
+    else if (worstRank < 0) { worst = eff; worstRank = s.rank as number; }
+  }
+}
+
+// 전체 응답 JSON 파싱 → AiEvalResult (ranking 은 summaries 의 rank 에서 파생).
+function parseEvalJson(text: string, members: AiMemberInput[]): AiEvalResult {
+  const clean = text.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+  let parsed: { summaries?: ({ idx: number } & Partial<AiMemberSummary>)[]; disclaimer?: string } = {};
+  try { parsed = JSON.parse(clean); } catch { /* 파싱 실패 시 빈 결과 */ }
+  const summaries: AiMemberSummary[] = (parsed.summaries ?? [])
+    .map(s => mapSummaryObj(s as Parameters<typeof mapSummaryObj>[0], members))
+    .filter((s): s is AiMemberSummary => !!s);
+  enforceGradeRankConsistency(summaries);
+  const ranking: AiRankItem[] = summaries
+    .filter(s => typeof s.rank === 'number')
+    .map(s => ({ userId: s.userId, rank: s.rank as number, reason: '' }))
+    .sort((a, b) => a.rank - b.rank);
+  return { summaries, ranking, disclaimer: parsed.disclaimer ?? '본 결과는 AI 참고 자료이며 최종 평가는 평가권자가 결정합니다.' };
+}
+
+// 스트리밍 버퍼에서 "<key>" 배열 안의 '완성된' 객체 문자열들을 추출(문자열/중첩 고려). 미완성 객체는 제외.
+function extractArrayObjects(buf: string, key: string): string[] {
+  const keyIdx = buf.indexOf(`"${key}"`);
+  if (keyIdx < 0) return [];
+  const arrStart = buf.indexOf('[', keyIdx);
+  if (arrStart < 0) return [];
+  const out: string[] = [];
+  let depth = 0, objStart = -1, inStr = false, esc = false;
+  for (let i = arrStart + 1; i < buf.length; i++) {
+    const c = buf[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === '{') { if (depth === 0) objStart = i; depth++; }
+    else if (c === '}') { depth--; if (depth === 0 && objStart >= 0) { out.push(buf.slice(objStart, i + 1)); objStart = -1; } }
+    else if (c === ']' && depth === 0) break; // summaries 배열 끝
+  }
+  return out;
+}
+
 export async function summarizeAndRankMembers(members: AiMemberInput[], annualContext = ''): Promise<AiEvalResult> {
   if (members.length === 0) return { summaries: [], ranking: [], disclaimer: '' };
   const criteria = await getEvalCriteria();
@@ -252,34 +333,38 @@ export async function summarizeAndRankMembers(members: AiMemberInput[], annualCo
   const res = await model().generateContent(prompt);
   const ms = Math.round((typeof performance !== 'undefined' ? performance.now() : 0) - t0);
   const um = res.response.usageMetadata as undefined | { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
-  // 계측: 입력 크기·소요·토큰(특히 thoughtsTokenCount 로 thinkingBudget 실제 적용 여부 확인)
   console.log(`[AI요약 계측] ${members.length}명 · 입력 ${prompt.length.toLocaleString()}자 · 소요 ${ms}ms · 토큰{입력:${um?.promptTokenCount ?? '?'}, 사고:${um?.thoughtsTokenCount ?? '?'}, 출력:${um?.candidatesTokenCount ?? '?'}} · finish:${res.response.candidates?.[0]?.finishReason ?? '?'}`);
-  const text = res.response.text();
-  // JSON 파싱 (혹시 코드펜스로 감싸오면 제거)
-  const clean = text.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-  const parsed = JSON.parse(clean) as {
-    summaries?: (Omit<AiMemberSummary, 'userId'> & { idx: number })[];
-    ranking?: (Omit<AiRankItem, 'userId'> & { idx: number })[];
-    disclaimer?: string;
-  };
-  // idx → 실제 userId 로 복원 (AI 가 idx 를 잘못 주면 해당 항목은 버림)
-  const summaries: AiMemberSummary[] = (parsed.summaries ?? [])
-    .filter(s => members[s.idx])
-    .map(s => ({
-      userId: members[s.idx].userId,
-      summary: s.summary ?? '',
-      strengths: s.strengths ?? [],
-      issues: s.issues ?? [],
-      suggestedGrade: s.suggestedGrade,
-      mentoringSummary: s.mentoringSummary,
-    }));
-  const ranking: AiRankItem[] = (parsed.ranking ?? [])
-    .filter(r => members[r.idx])
-    .map(r => ({ userId: members[r.idx].userId, rank: r.rank, reason: r.reason ?? '' }))
-    .sort((a, b) => a.rank - b.rank);
-  return {
-    summaries,
-    ranking,
-    disclaimer: parsed.disclaimer ?? '본 결과는 AI 참고 자료이며 최종 평가는 평가권자가 결정합니다.',
-  };
+  return parseEvalJson(res.response.text(), members);
+}
+
+/**
+ * 스트리밍 요약 — 완성되는 순서(=참고순위 1위부터)대로 onItem 콜백으로 1건씩 전달.
+ * 최종 반환은 전체 응답 재파싱(권위) — 스트리밍 중 놓친 항목·disclaimer 보강.
+ */
+export async function summarizeAndRankMembersStream(
+  members: AiMemberInput[],
+  annualContext = '',
+  onItem?: (item: AiMemberSummary) => void,
+): Promise<AiEvalResult> {
+  if (members.length === 0) return { summaries: [], ranking: [], disclaimer: '' };
+  const criteria = await getEvalCriteria();
+  const prompt = buildPrompt(members, criteria, annualContext);
+  const { stream, response } = await model().generateContentStream(prompt);
+  let buf = '';
+  let emitted = 0;
+  const seen = new Set<string>();
+  for await (const chunk of stream) {
+    const t = chunk.text();
+    if (t) buf += t;
+    const objs = extractArrayObjects(buf, 'summaries');
+    while (emitted < objs.length) {
+      let parsed: { idx: number } | null = null;
+      try { parsed = JSON.parse(objs[emitted]); } catch { break; } // 아직 미완성 — 다음 청크 대기
+      emitted++;
+      const item = parsed ? mapSummaryObj(parsed as Parameters<typeof mapSummaryObj>[0], members) : null;
+      if (item && !seen.has(item.userId)) { seen.add(item.userId); onItem?.(item); }
+    }
+  }
+  const final = await response;
+  return parseEvalJson(final.text(), members);
 }

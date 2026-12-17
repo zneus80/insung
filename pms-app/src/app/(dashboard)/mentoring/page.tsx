@@ -9,6 +9,7 @@ import {
   getHrAdmins, createNotification, getOrganizations, getAllUsers,
 } from '@/lib/firestore';
 import { notifyEvalReviewer } from '@/lib/eval-notifications';
+import { isUnder3mAtYearEnd } from '@/lib/tenure';
 import Header from '@/components/layout/Header';
 import { useEvalPeriod, EvalPeriodNotice } from '@/components/evaluation/EvalPeriodGate';
 import AuthGuard from '@/components/layout/AuthGuard';
@@ -70,6 +71,8 @@ function MentoringContent() {
   const year = selectedYear;
   // 과거 연도 OR 확정(잠금)된 연도는 읽기 전용
   const isPastYear = selectedYear < activeYear || isYearLocked(selectedYear);
+  // 입사 3개월 미만(평가연도 말 기준) — 육성면담서 작성 대상 아님
+  const ineligible = !!userProfile && isUnder3mAtYearEnd(userProfile.hireDate, activeYear);
 
   const [form, setForm] = useState(EMPTY_FORM);
   const [status, setStatus] = useState<MentoringForm['status']>('DRAFT');
@@ -164,6 +167,7 @@ function MentoringContent() {
 
   async function handleSave(submit: boolean) {
     if (!userProfile) return;
+    if (ineligible) { toast.error('입사 3개월 미만은 육성면담서 작성 대상이 아닙니다.'); return; }
     setSaving(true);
     try {
       if (!IS_MOCK) {
@@ -282,6 +286,23 @@ function MentoringContent() {
         <Header title="육성면담서" />
         <div className="p-6 space-y-4">
           {[1,2,3,4].map(i => <div key={i} className="h-32 animate-pulse rounded-2xl bg-gray-100" />)}
+        </div>
+      </div>
+    );
+  }
+
+  if (ineligible) {
+    return (
+      <div className="flex flex-col h-full">
+        <Header title="육성면담서" />
+        <div className="flex-1 overflow-y-auto p-6">
+          <div className="max-w-3xl mx-auto">
+            <div className="rounded-xl border bg-white p-8 flex flex-col items-center gap-3 text-center">
+              <AlertCircle className="h-10 w-10 text-gray-300" />
+              <p className="font-semibold text-gray-600">육성면담서 작성 대상이 아닙니다</p>
+              <p className="text-sm text-gray-400">{activeYear}년 말 기준 입사 3개월 미만 입사자는 해당 연도 육성면담서 작성 대상에서 제외됩니다.</p>
+            </div>
+          </div>
         </div>
       </div>
     );

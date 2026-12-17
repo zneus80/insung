@@ -6,34 +6,94 @@ import { useActiveYear } from '@/contexts/ActiveYearContext';
 import {
   getGoalsByUser, getWeeklyTasksByMembersAndYear, listInnovationActivitiesByUser,
   getSelfEvaluation, upsertSelfEvaluation, upsertIndividualEvaluation,
-  getOrganizations, getAllUsers,
+  getOrganizations, getAllUsers, setWeeklyItemImportant, getTeamWeeklyTasksByYear,
   requestSelfEvalEdit, withdrawSelfEvalEditRequest, getHrAdmins, createNotification,
 } from '@/lib/firestore';
 import { notifyEvalReviewer } from '@/lib/eval-notifications';
 import { getPerformerIds } from '@/lib/innovation';
 import { normalizeWeights } from '@/lib/goal-weight';
-import { shiftEnterSubmit } from '@/lib/utils';
+import { isUnder6mAtYearEnd } from '@/lib/tenure';
+import { shiftEnterSubmit, cn } from '@/lib/utils';
+import { useEscToClose } from '@/hooks/useEscToClose';
 import Header from '@/components/layout/Header';
 import { useEvalPeriod, EvalPeriodNotice } from '@/components/evaluation/EvalPeriodGate';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { toast } from 'sonner';
-import { Target, Star, Lightbulb, CheckCircle2, Lock, Pencil, XCircle, AlertCircle } from 'lucide-react';
-import type { Goal, InnovationActivityType } from '@/types';
+import { Target, Star, Lightbulb, CheckCircle2, Lock, Pencil, XCircle, AlertCircle, Search, X } from 'lucide-react';
+import type { Goal, InnovationActivityType, WeeklyTask } from '@/types';
 
 type Starred = { id: string; title: string };
 type Innov = { id: string; name: string; type: InnovationActivityType; instructed?: boolean };
+const MAX_STARS = 5; // 주요 일반업무 별표 — 1인당 연간 5개
+
+// 주간보고 문서에서 본인의 별표(중요) 일반업무 목록 계산 — 항목 id 중복 제거(주차 오름차순)
+function computeStarred(docs: WeeklyTask[], uid: string): Starred[] {
+  const seen = new Set<string>();
+  return docs
+    .flatMap(t => (t.hasDoneItems ?? []).map(i => ({ i, owner: i.authorId ?? t.userId })))
+    .filter(x => x.i.important && !x.i.goalId && x.owner === uid)
+    .map(x => ({ id: x.i.id, title: (x.i.title || x.i.content || '').trim() }))
+    .filter(x => x.title && !seen.has(x.id) && (seen.add(x.id), true));
+}
+// 팝업 표시용 — 주차별 팀 전체 일반업무(별표 대상 후보) 묶음, 최근 주차부터 역순
+type FindItem = { id: string; title: string; important: boolean; authorId: string; authorName: string; isMine: boolean };
+type FindRow = { week: number; weekStart: Date; weekEnd: Date; items: FindItem[] };
+function buildGeneralByWeek(docs: WeeklyTask[], uid: string, nameById: Record<string, string>): FindRow[] {
+  return docs
+    .map(d => ({
+      week: d.weekNumber,
+      weekStart: d.weekStart,
+      weekEnd: d.weekEnd,
+      items: (d.hasDoneItems ?? [])
+        .filter(i => !i.goalId)
+        .map(i => {
+          const authorId = i.authorId ?? d.userId ?? '';
+          return {
+            id: i.id,
+            title: (i.title || i.content || '').trim(),
+            important: !!i.important,
+            authorId,
+            authorName: nameById[authorId] ?? i.authorName ?? '팀원',
+            isMine: authorId === uid,
+          };
+        })
+        .filter(i => i.title)
+        // 본인 작성분 먼저, 그 다음 작성자명 순
+        .sort((a, b) => (Number(b.isMine) - Number(a.isMine)) || a.authorName.localeCompare(b.authorName, 'ko')),
+    }))
+    .filter(r => r.items.length > 0)
+    .sort((a, b) => b.week - a.week);
+}
+// 작성자별 현재 별표 개수(연 5개 제한 판정용)
+function countStarsByAuthor(docs: WeeklyTask[]): Record<string, number> {
+  const m: Record<string, number> = {};
+  for (const d of docs) for (const i of (d.hasDoneItems ?? [])) {
+    if (i.important && !i.goalId) {
+      const a = i.authorId ?? d.userId ?? '';
+      if (a) m[a] = (m[a] ?? 0) + 1;
+    }
+  }
+  return m;
+}
 
 export default function SelfEvalPage() {
   const { userProfile } = useAuth();
   const { beforePeriod, startDate } = useEvalPeriod(); // 평가기간 전 — 제출만 차단(작성·임시저장 허용)
   const { activeYear: year, isYearLocked } = useActiveYear();
   const locked = isYearLocked(year);
+  // 하반기 입사자(평가연도 말 기준 입사 6개월 미만) — 해당 연도 자기평가 대상 아님
+  const ineligible = !!userProfile && isUnder6mAtYearEnd(userProfile.hireDate, year);
 
   const [goals, setGoals] = useState<Goal[]>([]);       // 완료 핵심목표
   const [abandoned, setAbandoned] = useState<Goal[]>([]); // 포기 확정 핵심목표 (배지·제목만)
   const [starred, setStarred] = useState<Starred[]>([]); // 별표 일반업무
+  const [wtDocs, setWtDocs] = useState<WeeklyTask[]>([]);   // 본인 분해 문서 — 자기평가 별표 목록 계산용
+  const [teamDocs, setTeamDocs] = useState<WeeklyTask[]>([]); // 팀 전체 원본 — 업무 찾기 팝업용
+  const [nameById, setNameById] = useState<Record<string, string>>({});
+  const [findOpen, setFindOpen] = useState(false);       // 업무 찾기 팝업
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [innov, setInnov] = useState<Innov[]>([]);       // 참여 혁신활동
   const [goalMap, setGoalMap] = useState<Record<string, { comment: string; score: string }>>({});
   const [genMap, setGenMap] = useState<Record<string, { comment: string; score: string }>>({});
@@ -47,15 +107,17 @@ export default function SelfEvalPage() {
   const [showEditRequestInput, setShowEditRequestInput] = useState(false);
   const [editRequestInputValue, setEditRequestInputValue] = useState('');
 
-  const readOnly = locked || status === 'SUBMITTED';
+  const readOnly = locked || status === 'SUBMITTED' || ineligible;
 
   const load = useCallback(async () => {
     if (!userProfile) return;
     setLoading(true);
     try {
-      const [goalsList, wtDocs, innovAll, se] = await Promise.all([
+      const [goalsList, wtDocsRaw, teamDocsRaw, allUsers, innovAll, se] = await Promise.all([
         getGoalsByUser(userProfile.id, year),
         getWeeklyTasksByMembersAndYear([{ id: userProfile.id, organizationId: userProfile.organizationId }], year),
+        getTeamWeeklyTasksByYear(userProfile.organizationId, year),
+        getAllUsers(),
         listInnovationActivitiesByUser(userProfile.id),
         getSelfEvaluation(userProfile.id, year),
       ]);
@@ -63,14 +125,11 @@ export default function SelfEvalPage() {
       setGoals(completed);
       // 포기 확정 핵심목표 (임원 승인 + 조직변경 자동포기 제외) — 배지·제목만 표기
       setAbandoned(goalsList.filter(g => g.status === 'ABANDONED' && !!g.approvedBy && !g.autoAbandonedByOrgChange));
-      // 별표 일반업무(goalId 없는 hasDone important) — 항목 id 중복 제거
-      const seen = new Set<string>();
-      const stars = wtDocs
-        .flatMap(t => (t.hasDoneItems ?? []).map(i => ({ i, owner: i.authorId ?? t.userId })))
-        .filter(x => x.i.important && !x.i.goalId && x.owner === userProfile.id)
-        .map(x => ({ id: x.i.id, title: (x.i.title || x.i.content || '').trim() }))
-        .filter(x => x.title && !seen.has(x.id) && (seen.add(x.id), true));
-      setStarred(stars);
+      // 주간보고 원본 보관(팝업=팀 전체, 별표 목록=본인) + 작성자명 맵
+      setWtDocs(wtDocsRaw);
+      setTeamDocs(teamDocsRaw);
+      setNameById(Object.fromEntries(allUsers.map(u => [u.id, u.name])));
+      setStarred(computeStarred(wtDocsRaw, userProfile.id));
       // TDS 지시자(수행자 아님)는 서술 없이 '(지시)' 표시만 — 상위 평가자 확인용
       setInnov(innovAll.filter(a => a.year === year).map(a => ({
         id: a.id,
@@ -117,8 +176,55 @@ export default function SelfEvalPage() {
     return Math.round(t * 10) / 10;
   }, [goals, starred, goalMap, genMap, corePct]);
 
+  // ── 업무 찾기 팝업 ──────────────────────────────────────────
+  useEscToClose(findOpen, () => setFindOpen(false));
+  const generalByWeek = useMemo(
+    () => buildGeneralByWeek(teamDocs, userProfile?.id ?? '', nameById),
+    [teamDocs, userProfile?.id, nameById],
+  );
+  // 작성자별 별표 개수 — 연 5개 제한 판정(본인·타 팀원 각각 적용)
+  const starCountByAuthor = useMemo(() => countStarsByAuthor(teamDocs), [teamDocs]);
+
+  // 팝업에서 별표 토글 — 팀 주간보고 문서에 즉시 반영. 작성자별 5개 제한. 본인 분이면 자기평가 목록도 동기화.
+  async function toggleStarFromFind(row: FindRow, item: FindItem) {
+    if (!userProfile || readOnly) return;
+    if (!item.isMine) return; // 다른 작성자 업무는 지정 불가(보기 전용)
+    const turningOn = !item.important;
+    if (turningOn && (starCountByAuthor[item.authorId] ?? 0) >= MAX_STARS) {
+      toast.error(item.isMine
+        ? `주요 일반업무 별표는 1인당 연간 ${MAX_STARS}개까지만 지정할 수 있습니다.`
+        : `${item.authorName}님의 주요 일반업무 별표가 이미 ${MAX_STARS}개입니다.`);
+      return;
+    }
+    setTogglingId(item.id);
+    try {
+      const ok = await setWeeklyItemImportant(
+        { kind: 'team', orgId: userProfile.organizationId }, year, row.week, item.id, turningOn);
+      if (!ok) { toast.error('주간보고 항목을 찾지 못했습니다. 새로고침 후 다시 시도해주세요.'); return; }
+      // 팀 원본 로컬 반영 → 팝업 체크·작성자 카운트 갱신
+      const flip = (docs: WeeklyTask[]) => docs.map(d =>
+        d.weekNumber === row.week
+          ? { ...d, hasDoneItems: (d.hasDoneItems ?? []).map(i => i.id === item.id ? { ...i, important: turningOn } : i) }
+          : d);
+      setTeamDocs(prev => flip(prev));
+      // 본인 작성분이면 자기평가 '주요 일반업무' 목록에도 반영
+      if (item.isMine) {
+        const nextMine = flip(wtDocs);
+        setWtDocs(nextMine);
+        setStarred(computeStarred(nextMine, userProfile.id));
+      }
+      toast.success(turningOn
+        ? (item.isMine ? '주요 일반업무로 지정했습니다.' : `${item.authorName}님 업무를 별표 지정했습니다.`)
+        : '별표를 해제했습니다.');
+    } catch (e) {
+      console.error('[업무 찾기 별표] 실패:', e);
+      toast.error('별표 변경에 실패했습니다.');
+    } finally { setTogglingId(null); }
+  }
+
   async function handleSave(submit: boolean) {
     if (!userProfile) return;
+    if (ineligible) { toast.error('하반기 입사자(입사 6개월 미만)는 자기평가 대상이 아닙니다.'); return; }
     if (locked) { toast.error(`${year}년은 확정된 연도입니다.`); return; }
     setSaving(true);
     try {
@@ -225,6 +331,23 @@ export default function SelfEvalPage() {
     );
   }
 
+  if (ineligible) {
+    return (
+      <div className="flex flex-col h-full">
+        <Header title="자기평가" showBack />
+        <div className="flex-1 overflow-y-auto p-6">
+          <div className="max-w-3xl mx-auto">
+            <div className="rounded-xl border bg-white p-8 flex flex-col items-center gap-3 text-center">
+              <AlertCircle className="h-10 w-10 text-gray-300" />
+              <p className="font-semibold text-gray-600">자기평가 대상이 아닙니다</p>
+              <p className="text-sm text-gray-400">{year}년 말 기준 입사 6개월 미만(하반기 입사자)은 해당 연도 자기평가 대상에서 제외됩니다.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col h-full">
       <Header title="자기평가" showBack />
@@ -282,7 +405,13 @@ export default function SelfEvalPage() {
           <section className="rounded-xl border bg-white overflow-hidden">
             <div className="flex items-center gap-2 border-b bg-gray-50/70 px-4 py-2.5">
               <Star className="h-4 w-4 text-amber-500" />
-              <h3 className="text-sm font-bold text-amber-700">주요 일반업무 <span className="text-xs font-normal text-gray-400">(주간보고 별표 · 항목당 4%, 5개 만점 20%)</span></h3>
+              <h3 className="text-sm font-bold text-amber-700 flex-1 min-w-0">주요 일반업무 <span className="text-xs font-normal text-gray-400">(주간보고 별표 · 항목당 4%, 5개 만점 20%)</span></h3>
+              {!readOnly && (
+                <button onClick={() => setFindOpen(true)}
+                  className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-700 hover:bg-amber-50 transition-colors">
+                  <Search className="h-3.5 w-3.5" /> 업무 찾기
+                </button>
+              )}
             </div>
             <div className="p-4 space-y-3">
               {starred.length === 0 ? <p className="text-xs text-gray-400">주간보고에서 별표(★)한 일반업무가 없습니다.</p> : starred.map(s => (
@@ -379,8 +508,77 @@ export default function SelfEvalPage() {
           )}
         </div>
       </div>
+
+      {/* 업무 찾기 팝업 — 주차별 일반업무 별표 지정(주간보고 동시 연동) */}
+      {findOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={() => setFindOpen(false)}>
+          <div className="w-full max-w-lg rounded-2xl bg-white shadow-xl flex flex-col max-h-[85vh]" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between border-b border-gray-100 px-5 py-4">
+              <div>
+                <h3 className="text-base font-semibold text-gray-900 flex items-center gap-1.5"><Search className="h-4 w-4 text-amber-500" /> 업무 찾기</h3>
+                <p className="text-xs text-gray-400 mt-0.5">팀 전체 일반업무입니다. 별표(★)는 <b>본인 작성분만</b> 지정할 수 있으며, 주간보고와 자기평가에 함께 반영됩니다. (연 {MAX_STARS}개)</p>
+              </div>
+              <button onClick={() => setFindOpen(false)} className="shrink-0 rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 transition-colors">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-between px-5 py-2.5 border-b border-gray-100 bg-amber-50/40">
+              <span className="text-xs text-gray-500">최근 주차부터 · 본인 작성분 먼저</span>
+              <span className={cn('text-xs font-semibold', starred.length >= MAX_STARS ? 'text-red-500' : 'text-amber-700')}>
+                내 별표 {starred.length} / {MAX_STARS}
+              </span>
+            </div>
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              {generalByWeek.length === 0 ? (
+                <p className="text-sm text-gray-400 text-center py-8">팀 주간보고에 작성된 일반업무가 없습니다.</p>
+              ) : generalByWeek.map(row => (
+                <div key={row.week} className="space-y-1.5">
+                  <p className="text-xs font-semibold text-gray-500">
+                    {year}년 {row.week}주차 <span className="font-normal text-gray-400">({fmtShort(row.weekStart)} ~ {fmtShort(row.weekEnd)})</span>
+                  </p>
+                  <div className="rounded-lg border border-gray-100 divide-y divide-gray-50 overflow-hidden">
+                    {row.items.map(item => {
+                      const atLimit = !item.important && (starCountByAuthor[item.authorId] ?? 0) >= MAX_STARS;
+                      const disabled = !item.isMine || togglingId === item.id || atLimit;
+                      return (
+                        <button key={item.id} type="button"
+                          disabled={disabled}
+                          onClick={() => toggleStarFromFind(row, item)}
+                          className={cn('w-full flex items-start gap-2.5 px-3 py-2.5 text-left transition-colors',
+                            item.important ? 'bg-amber-50/70' : '',
+                            !item.isMine ? 'cursor-default' : (item.important ? 'hover:bg-amber-50' : 'hover:bg-gray-50'),
+                            atLimit && item.isMine && 'opacity-50 cursor-not-allowed')}
+                          title={!item.isMine ? '다른 작성자의 업무는 지정할 수 없습니다.'
+                            : atLimit ? `별표가 이미 ${MAX_STARS}개입니다.`
+                            : (item.important ? '별표 해제' : '주요 일반업무로 지정')}>
+                          <Star className={cn('h-4 w-4 shrink-0 mt-0.5',
+                            item.important ? 'fill-amber-400 text-amber-500' : (item.isMine ? 'text-gray-300' : 'text-gray-200'))} />
+                          <span className="flex-1 min-w-0">
+                            <span className={cn('text-sm', item.important ? 'text-gray-900 font-medium' : (item.isMine ? 'text-gray-700' : 'text-gray-500'))}>{item.title}</span>
+                            <span className={cn('ml-2 shrink-0 inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium align-middle',
+                              item.isMine ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-100 text-gray-500')}>
+                              {item.isMine ? '나' : item.authorName}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="border-t border-gray-100 px-5 py-3 flex justify-end">
+              <Button size="sm" variant="outline" onClick={() => setFindOpen(false)}>닫기</Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
+}
+
+function fmtShort(d: Date) {
+  return `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function ItemRow({ title, weight, comment, score, readOnly, onComment, onScore, onShiftEnter }: {

@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
+import { isUnder6mAtYearEnd } from '@/lib/tenure';
 import {
   getOrganizations,
   getOrgSnapshot,
@@ -285,14 +286,17 @@ function OrgEvaluationContent() {
   }
   const isActiveGradeYear = gradeSelectedYear === year;
 
-  // 조직 산하 전체 평가 대상 인원 수 (재귀 하위 포함) — 임원·CEO 는 쿼터 기준에서 제외
+  // 조직 산하 전체 평가 대상 인원 수 (재귀 하위 포함)
+  //  - 임원·CEO 는 쿼터 기준에서 제외
+  //  - 평가연도 말(12/31) 기준 입사 6개월 미만(하반기 입사자)은 평가 대상이 아니므로 제외
   function getMemberCount(orgId: string): number {
     const descIds = findDescendantIds(orgId, allOrgs);
     return allUsers.filter(u =>
       descIds.includes(u.organizationId) &&
       u.role !== 'EXECUTIVE' &&
       u.role !== 'CEO' &&
-      u.isActive !== false,
+      u.isActive !== false &&
+      !isUnder6mAtYearEnd(u.hireDate, year),
     ).length;
   }
 

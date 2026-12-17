@@ -43,7 +43,9 @@ const CATEGORY_SPAN = 10; // 최근 10년만 카테고리화
 
 function AwardsContent() {
   const { userProfile } = useAuth();
-  const { activeYear } = useActiveYear();
+  const { activeYear, calendarYear } = useActiveYear();
+  // 목록 상단 연도 = 활성 연도와 달력 연도 중 늦은 쪽 — 연도 전환 전(1월)에 입력한 새해 포상도 보이도록
+  const topYear = Math.max(activeYear, calendarYear);
   const [users, setUsers] = useState<User[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(true);
 
@@ -90,8 +92,8 @@ function AwardsContent() {
   async function loadRecent() {
     setLoadingRecent(true);
     try {
-      const startYear = activeYear - CATEGORY_SPAN + 1;
-      const list = await getAwardsByYearRange(startYear, activeYear);
+      const startYear = topYear - CATEGORY_SPAN + 1;
+      const list = await getAwardsByYearRange(startYear, topYear);
       setRecentAwards(list);
     } finally {
       setLoadingRecent(false);
@@ -99,7 +101,7 @@ function AwardsContent() {
   }
 
   useEffect(() => { loadUsers(); }, []);
-  useEffect(() => { loadRecent(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [activeYear]);
+  useEffect(() => { loadRecent(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [topYear]);
   // activeYear 가 바뀌면 펼침 기본값도 그 해로 동기화
   useEffect(() => { setOpenYears(new Set([activeYear])); }, [activeYear]);
 
@@ -155,13 +157,13 @@ function AwardsContent() {
   // ── 카테고리(연도별) 그룹핑 ─────────────────────────
   const awardsByYear = useMemo(() => {
     const m = new Map<number, Award[]>();
-    for (let y = activeYear; y > activeYear - CATEGORY_SPAN; y--) m.set(y, []);
+    for (let y = topYear; y > topYear - CATEGORY_SPAN; y--) m.set(y, []);
     recentAwards.forEach(a => {
       const y = parseInt(a.awardDate.slice(0, 4), 10);
       if (m.has(y)) m.get(y)!.push(a);
     });
     return m;
-  }, [recentAwards, activeYear]);
+  }, [recentAwards, topYear]);
 
   // ── 과거 이력 조회 ─────────────────────────────────
   async function handleSearch() {
@@ -371,7 +373,7 @@ function AwardsContent() {
           <div className="px-5 py-4 border-b bg-gray-50 flex items-center justify-between">
             <h3 className="text-sm font-semibold text-gray-900">연도별 포상 이력 조회</h3>
             <span className="text-xs text-gray-400">
-              {activeYear - CATEGORY_SPAN + 1} ~ {activeYear} ({CATEGORY_SPAN}년)
+              {topYear - CATEGORY_SPAN + 1} ~ {topYear} ({CATEGORY_SPAN}년)
             </span>
           </div>
           {loadingRecent ? (

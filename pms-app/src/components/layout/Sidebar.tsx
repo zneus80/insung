@@ -39,7 +39,7 @@ import { signOut } from '@/lib/auth';
 import {
   getUnreadNotificationCount,
   getOrganizations, getAllUsers, getPendingGoalsByOrganizations, getPendingWeightChangeRequestsForApprover,
-  getAnnouncements, getTeamWeeklyTask,
+  getAnnouncements, getTeamWeeklyTask, hasNewCompletedGoalsSince, hasNewFormSubmissionsSince,
 } from '@/lib/firestore';
 import type { UserRole } from '@/types';
 import { filterMyActionableGoals, type EffectiveEvalRole } from '@/lib/approval-filters';
@@ -407,6 +407,8 @@ export default function Sidebar() {
   const [approvalsCount, setApprovalsCount] = useState(0);
   const [announcementsNew, setAnnouncementsNew] = useState(false);
   const [weeklyNew, setWeeklyNew] = useState(false);
+  const [progressDoneNew, setProgressDoneNew] = useState(false); // 전사 완료 신규
+  const [formSubmitsNew, setFormSubmitsNew] = useState(false); // 전사 육성면담서·자기평가 신규 제출
   // 모바일 전체메뉴 드로어 — 경로가 바뀌면 자동으로 닫는다.
   const [mobileOpen, setMobileOpen] = useState(false);
   useEffect(() => { setMobileOpen(false); }, [pathname]);
@@ -493,6 +495,34 @@ export default function Sidebar() {
           else setWeeklyNew(upd > 0 && upd > Number(localStorage.getItem(key) ?? 0));
         }
       } catch { /* 무시 */ }
+      // 4) 전사 업무추진현황 '완료 항목' 신규 — 마지막 확인 이후 완료 전환된 목표가 있으면 배지 (확인 시 해제)
+      if ((role === 'MEMBER' || role === 'TEAM_LEAD' || role === 'EXECUTIVE') && typeof window !== 'undefined') {
+        try {
+          const key = `seenProgressDone_${uid}`;
+          if (pathname.startsWith('/progress/company')) {
+            localStorage.setItem(key, String(Date.now()));
+            if (!cancelled) setProgressDoneNew(false);
+          } else {
+            const lastSeen = new Date(Number(localStorage.getItem(key) ?? 0));
+            const has = await hasNewCompletedGoalsSince(lastSeen);
+            if (!cancelled) setProgressDoneNew(has);
+          }
+        } catch { /* 무시 */ }
+      }
+      // 5) HR 전사 육성면담서·자기평가 신규 제출 — 작은 배지(벨 알림 아님). 화면 열면 해제.
+      if ((userProfile.isHrAdmin || userProfile.isHrMaster) && typeof window !== 'undefined') {
+        try {
+          const key = `seenFormSubmits_${uid}`;
+          if (pathname.startsWith('/mentoring/all')) {
+            localStorage.setItem(key, String(Date.now()));
+            if (!cancelled) setFormSubmitsNew(false);
+          } else {
+            const lastSeen = new Date(Number(localStorage.getItem(key) ?? 0));
+            const has = await hasNewFormSubmissionsSince(lastSeen);
+            if (!cancelled) setFormSubmitsNew(has);
+          }
+        } catch { /* 무시 */ }
+      }
     })();
     return () => { cancelled = true; };
   }, [userProfile, pathname]);
@@ -619,6 +649,12 @@ export default function Sidebar() {
                   {item.href === '/tasks' && weeklyNew && (
                     <span className="h-2 w-2 rounded-full bg-red-500" title="새 작성 내용" />
                   )}
+                  {item.href === '/progress/company' && progressDoneNew && (
+                    <span className="h-2 w-2 rounded-full bg-red-500" title="새 완료 항목" />
+                  )}
+                  {item.href === '/mentoring/all' && formSubmitsNew && (
+                    <span className="h-2 w-2 rounded-full bg-red-500" title="신규 제출" />
+                  )}
                 </Link>
                 )}
               </div>
@@ -691,7 +727,7 @@ export default function Sidebar() {
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 flex items-stretch border-t border-gray-200 bg-white/95 backdrop-blur pb-[env(safe-area-inset-bottom)]">
         {bottomItems.map(item => {
           const active = isItemActive(item.href);
-          const badge = (item.href === '/approvals' && approvalsCount > 0) || (item.href === '/tasks' && weeklyNew);
+          const badge = (item.href === '/approvals' && approvalsCount > 0) || (item.href === '/tasks' && weeklyNew) || (item.href === '/progress/company' && progressDoneNew) || (item.href === '/mentoring/all' && formSubmitsNew);
           return (
             <Link key={item.href} href={item.href} title={item.label} aria-label={item.label}
               className={cn('relative flex flex-1 items-center justify-center py-3',
