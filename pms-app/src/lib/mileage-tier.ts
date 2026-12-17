@@ -63,7 +63,8 @@ export function getTier(points: number): MileageTier {
 export function getTierProgress(points: number): number {
   const tier = getTier(points);
   if (tier.max === Infinity) return 100;
-  return Math.round(((points - tier.min) / (tier.max - tier.min + 1)) * 100);
+  // 0~100 으로 고정 — 음수·비정상 점수에서 진행 막대가 음수 폭이 되지 않도록
+  return Math.max(0, Math.min(100, Math.round(((points - tier.min) / (tier.max - tier.min + 1)) * 100)));
 }
 
 /** 다음 등급까지 남은 점수 */

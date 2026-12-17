@@ -271,17 +271,24 @@ const GRADE_CHR = ['A', 'B', 'C', 'D', 'E'];
  */
 function enforceGradeRankConsistency(summaries: AiMemberSummary[]): void {
   const ordered = summaries.filter(s => typeof s.rank === 'number').sort((a, b) => (a.rank as number) - (b.rank as number));
-  let worst = -1;        // 지금까지(상위 순위) 등급 중 가장 낮은(나쁜) 심각도
-  let worstRank = -1;    // 그 심각도가 확정된 순위 — 동순위는 서로 클램프하지 않도록
-  for (const s of ordered) {
-    const sev = s.suggestedGrade ? GRADE_SEV[s.suggestedGrade] : undefined;
-    if (sev == null) continue;
-    // 상위(더 높은) 순위자의 최저 등급보다 좋을 수 없음. 단, 같은 순위면 그 제약을 적용하지 않음.
-    const floor = (worstRank >= 0 && (s.rank as number) > worstRank) ? worst : -1;
-    const eff = Math.max(sev, floor);
-    s.suggestedGrade = GRADE_CHR[eff];
-    if (eff > worst) { worst = eff; worstRank = s.rank as number; }
-    else if (worstRank < 0) { worst = eff; worstRank = s.rank as number; }
+  // floor = '엄격히 더 높은 순위'들이 받은 등급 중 가장 나쁜 심각도. 같은 순위 그룹을 한 묶음으로 처리해
+  // 동순위끼리는 서로 내리지 않되, 상위 순위의 하한은 그룹 전원에게 똑같이 적용한다.
+  // (구 구현은 동순위 2번째 사람에게 하한을 건너뛰어 '1위 B · 공동 2위 A' 같은 역전이 남았음 — 시뮬로 검출)
+  let floor = -1;
+  for (let i = 0; i < ordered.length;) {
+    const rank = ordered[i].rank;
+    let groupWorst = floor;
+    let j = i;
+    for (; j < ordered.length && ordered[j].rank === rank; j++) {
+      const s = ordered[j];
+      const sev = s.suggestedGrade ? GRADE_SEV[s.suggestedGrade] : undefined;
+      if (sev == null) continue;
+      const eff = Math.max(sev, floor);
+      s.suggestedGrade = GRADE_CHR[eff];
+      if (eff > groupWorst) groupWorst = eff;
+    }
+    floor = groupWorst;
+    i = j;
   }
 }
 

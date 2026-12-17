@@ -3,19 +3,22 @@ export const dynamic = 'force-dynamic';
 import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 
 /**
- * 초대 수락 마무리 — 권한이 필요한 부분만 서버(Admin SDK)에서 처리.
+ * 초대 수락 마무리 — users 문서 생성을 포함해 권한이 걸린 부분은 전부 서버(Admin SDK)에서 처리.
  *
  * 클라이언트가 createUserWithEmailAndPassword 로 Auth 계정을 만든 뒤(=본인 로그인 상태) 호출한다.
- * 신규 가입자는 '남의' placeholder users 문서를 삭제할 권한이 없어(규칙상 owner/HR만) 여기서 대신 처리한다.
+ * ⚠️ 보안: 본인 users 문서의 role·organizationId 를 클라이언트가 쓰면 누구나 자기 역할을 정할 수 있다(권한 상승).
+ *    그래서 문서 생성은 여기서만 하고, 값은 '초대장'에 HR 이 적어둔 것만 사용한다. (firestore.rules 도 본인 생성 차단)
  *
  * 입력: { token: string, idToken: string }
  *  1) idToken 검증 → 호출자 uid·email 확보
- *  2) 초대 문서 확인 + 이메일 일치 검증(초대 대상 본인인지)
- *  3) placeholder users 문서 삭제(있고 uid 와 다를 때)
- *  4) 초대 사용처리(usedAt, userId=uid)
+ *  2) 초대 문서 확인: 이메일 일치(초대 대상 본인) · 만료 · 이미 사용됨 여부
+ *  3) 비활성화된 계정이면 거부
+ *  4) users/{uid} 생성(초대장의 역할·조직)
+ *  5) placeholder users 문서 삭제(있고 uid 와 다를 때)
+ *  6) 초대 사용처리(usedAt, userId=uid)
  */
 function adminApp() {
   if (getApps().length > 0) return getApp();
@@ -50,20 +53,54 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: '초대 정보를 찾을 수 없습니다.' }, { status: 404 });
     }
     const inv = invSnap.data() ?? {};
-    const invEmail = (inv.email ?? '').toLowerCase();
-    // 초대 대상 본인만 마무리 가능
-    if (invEmail && callerEmail && invEmail !== callerEmail) {
+    const invEmail = String(inv.email ?? '').trim().toLowerCase();
+    // 초대 대상 본인만 마무리 가능 — 양쪽 이메일이 모두 있고 일치해야 함(빈 값 통과 금지)
+    if (!invEmail || !callerEmail || invEmail !== callerEmail) {
       return NextResponse.json({ error: '초대 이메일과 로그인 계정이 일치하지 않습니다.' }, { status: 403 });
     }
+    // 이미 사용된 초대 — 같은 계정의 재시도면 그대로 성공 처리(문서를 다시 쓰지 않음: 이후 HR 이 바꾼 역할을 되돌리지 않도록),
+    // 다른 계정이면 거부
+    if (inv.usedAt) {
+      if (inv.userId === uid) return NextResponse.json({ ok: true, alreadyUsed: true });
+      return NextResponse.json({ error: '이미 사용된 초대입니다.' }, { status: 409 });
+    }
+    // 만료 확인
+    const exp = inv.expiresAt?.toDate ? inv.expiresAt.toDate() : (inv.expiresAt ? new Date(inv.expiresAt) : null);
+    if (exp && exp.getTime() < Date.now()) {
+      return NextResponse.json({ error: '만료된 초대입니다. HR 관리자에게 재발송을 요청하세요.' }, { status: 410 });
+    }
 
-    // 3) placeholder users 문서 삭제 (있고 신규 uid 와 다를 때)
-    const placeholderId: string | undefined = inv.userId;
+    // 3) placeholder 가 '활성화됐다가 비활성화된' 계정이면 거부(관리자가 막은 계정의 재가입 방지)
+    const placeholderId: string | undefined = inv.userId || undefined;
+    if (placeholderId && placeholderId !== uid) {
+      const ph = await db.collection('users').doc(placeholderId).get();
+      if (ph.exists && ph.data()?.wasActivated === true && ph.data()?.isActive === false) {
+        return NextResponse.json({ error: '관리자가 비활성화한 계정입니다. HR 관리자에게 문의하세요.' }, { status: 403 });
+      }
+    }
+
+    // 4) 본인 users 문서 생성 — 역할·조직은 초대장(HR 이 작성) 값만 사용. 클라이언트 입력은 일절 쓰지 않는다.
+    if (!inv.role) return NextResponse.json({ error: '초대 정보에 역할이 없습니다. HR 관리자에게 문의하세요.' }, { status: 400 });
+    await db.collection('users').doc(uid).set({
+      email: inv.email,
+      name: inv.name ?? '',
+      role: inv.role,
+      organizationId: inv.organizationId ?? '',
+      position: inv.position ?? '',
+      isActive: true,
+      wasActivated: true,
+      passwordChangedAt: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    // 5) placeholder users 문서 삭제 (있고 신규 uid 와 다를 때)
     if (placeholderId && placeholderId !== uid) {
       try { await db.collection('users').doc(placeholderId).delete(); }
       catch (e) { console.error('[invite/finalize] placeholder 삭제 실패:', e); }
     }
 
-    // 4) 초대 사용처리
+    // 6) 초대 사용처리
     await invRef.set({ usedAt: new Date(), userId: uid }, { merge: true });
 
     return NextResponse.json({ ok: true });

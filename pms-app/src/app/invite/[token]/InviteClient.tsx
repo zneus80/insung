@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { getInvitation, createUser } from '@/lib/firestore';
+import { getInvitation } from '@/lib/firestore';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
@@ -82,19 +82,8 @@ export default function InvitePage() {
         }
       }
 
-      // 본인 users 문서 생성/갱신 (owner 권한 — 허용)
-      await createUser(cred.user.uid, {
-        email: invitation.email,
-        name: invitation.name,
-        role: invitation.role,
-        organizationId: invitation.organizationId ?? '',
-        position: invitation.position ?? '',
-        isActive: true,
-        wasActivated: true,
-        passwordChangedAt: new Date(),
-      });
-
-      // 권한 필요한 마무리(placeholder 삭제 + 초대 사용처리)는 서버(Admin)에서 — 신규 가입자는 남의 문서 삭제 권한이 없음
+      // 본인 users 문서 생성 + 마무리(placeholder 삭제·초대 사용처리)는 서버(Admin)에서만 처리한다.
+      // 역할·조직을 클라이언트가 쓰면 누구나 자기 권한을 정할 수 있으므로(권한 상승), 서버가 초대장 값으로 생성한다.
       const idToken = await cred.user.getIdToken();
       const res = await fetch('/api/invite/finalize', {
         method: 'POST',
@@ -104,7 +93,9 @@ export default function InvitePage() {
       if (!res.ok) {
         const { error } = await res.json().catch(() => ({ error: '' }));
         console.error('[invite] finalize 실패:', error);
-        // 계정·문서는 생성됐으므로 진행은 계속(중복 placeholder 는 HR이 정리 가능)
+        toast.error(error || '계정 설정을 마무리하지 못했습니다. 잠시 후 다시 시도하거나 HR 관리자에게 문의하세요.');
+        setSubmitting(false);
+        return;
       }
 
       setDone(true);
