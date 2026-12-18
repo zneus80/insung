@@ -1300,7 +1300,8 @@ export async function upsertIndividualEvaluation(
       changes.push(`execGrade: ${existing.execGrade ?? '∅'} → ${safeData.execGrade ?? '∅'}`);
     }
     if (changes.length > 0) {
-      const actorId = safeData.execConfirmedBy ?? safeData.hqReviewedBy ?? safeData.leadSubmittedBy ?? 'unknown';
+      // 행위자는 실제 로그인 사용자 — 규칙이 actorId == 본인만 허용(감사 로그 위조 방지)
+      const actorId = auth.currentUser?.uid ?? safeData.execConfirmedBy ?? safeData.hqReviewedBy ?? safeData.leadSubmittedBy ?? 'unknown';
       createAuditLog({
         action: 'EVAL_GRADE_CHANGE',
         actorId,

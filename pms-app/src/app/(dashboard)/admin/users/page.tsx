@@ -29,7 +29,7 @@ async function adminAuthHeaders(): Promise<Record<string, string>> {
 import { isEmulator } from '@/lib/auth';
 import * as XLSX from 'xlsx';
 
-const TEMP_PASSWORD = 'Insung@1234!';
+import { generateTempPassword } from '@/lib/temp-password';
 
 const ROLES: { value: UserRole; label: string }[] = [
   { value: 'MEMBER',    label: '팀원' },
@@ -450,7 +450,7 @@ function UsersContent() {
   }
 
   // 직접 등록: Firebase Auth 계정 즉시 생성 + 임시 비밀번호 부여
-  const [directResult, setDirectResult] = useState<{ name: string; email: string; password: string } | null>(null);
+  const [directResult, setDirectResult] = useState<{ name: string; email: string; password: string; reset?: boolean } | null>(null);
 
   async function handleDirectRegister(user: User) {
     setSaving(true);
@@ -463,7 +463,8 @@ function UsersContent() {
         const host = process.env.NEXT_PUBLIC_EMULATOR_HOST ?? 'localhost';
         connectAuthEmulator(secondaryAuth, `http://${host}:9099`, { disableWarnings: true });
       }
-      const cred = await createUserWithEmailAndPassword(secondaryAuth, user.email, TEMP_PASSWORD);
+      const tempPassword = generateTempPassword();   // 계정마다 새 임시 비밀번호
+      const cred = await createUserWithEmailAndPassword(secondaryAuth, user.email, tempPassword);
       // 기존 placeholder 문서(random UUID) 삭제 후 Firebase Auth UID로 재생성
       // (메인 auth는 HR 관리자로 유지되므로 Firestore 권한 정상)
       await createUser(cred.user.uid, {
@@ -474,7 +475,7 @@ function UsersContent() {
         wasActivated: true,
       });
       if (user.id !== cred.user.uid) await deleteUser(user.id);
-      setDirectResult({ name: user.name, email: user.email, password: TEMP_PASSWORD });
+      setDirectResult({ name: user.name, email: user.email, password: tempPassword });
       await load();
     } catch (e: any) {
       // 이미 Firebase Auth 에 같은 이메일 계정이 있는 경우: 기존 Auth 계정과 placeholder 연결
@@ -487,7 +488,7 @@ function UsersContent() {
           });
           const json = await res.json();
           if (!res.ok) throw new Error(json.error || '연결 실패');
-          setDirectResult({ name: user.name, email: user.email, password: json.password ?? TEMP_PASSWORD });
+          setDirectResult({ name: user.name, email: user.email, password: json.password ?? '' });
           toast.success('기존 Firebase 계정과 연결했습니다. 임시 비밀번호로 로그인하세요.');
           await load();
         } catch (le: any) {
@@ -503,7 +504,7 @@ function UsersContent() {
   }
 
   async function handleResetPassword(user: User) {
-    if (!confirm(`${user.name}님의 비밀번호를 초기화하시겠습니까?\n초기 비밀번호: 1q2w3e4r!`)) return;
+    if (!confirm(`${user.name}님의 비밀번호를 초기화하시겠습니까?\n새 임시 비밀번호가 발급되고, 기존 로그인은 모두 해제됩니다.`)) return;
     // 본인 재인증 후 실행 (D-2)
     pendingReauthAction.current = async () => {
       setSaving(true);
@@ -513,8 +514,10 @@ function UsersContent() {
           headers: await adminAuthHeaders(),
           body: JSON.stringify({ uid: user.id }),
         });
-        if (!res.ok) throw new Error((await res.json()).error);
-        toast.success(`${user.name}님의 비밀번호가 초기화되었습니다. (1q2w3e4r!)`);
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error);
+        // 임시 비밀번호는 이 창에서 한 번만 표시 — 당사자에게 직접 전달
+        setDirectResult({ name: user.name, email: user.email, password: json.password ?? '', reset: true });
         if (userProfile) {
           createAuditLog({
             action: 'PASSWORD_RESET',
@@ -908,13 +911,14 @@ function UsersContent() {
           <DialogContent>
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
-                <UserCheck className="h-5 w-5 text-green-500" /> 직접 등록 완료
+                <UserCheck className="h-5 w-5 text-green-500" /> {directResult?.reset ? '비밀번호 초기화 완료' : '직접 등록 완료'}
               </DialogTitle>
             </DialogHeader>
             <div className="space-y-4 pt-2">
               <p className="text-sm text-gray-600">
-                <span className="font-semibold">{directResult?.name}</span>님의 계정이 생성되었습니다.
+                <span className="font-semibold">{directResult?.name}</span>님의 {directResult?.reset ? '비밀번호가 초기화되었습니다' : '계정이 생성되었습니다'}.
                 아래 임시 비밀번호를 당사자에게 전달하고 로그인 후 변경하도록 안내하세요.
+                이 창을 닫으면 다시 볼 수 없습니다.
               </p>
               <div className="rounded-lg border bg-gray-50 p-4 space-y-2">
                 <div className="flex justify-between text-sm">

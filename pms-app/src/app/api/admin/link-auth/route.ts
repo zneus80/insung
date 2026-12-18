@@ -6,7 +6,7 @@ import { requireHr } from '@/lib/api-auth';
 import { initializeApp, getApps, getApp, cert } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 
-const RESET_PASSWORD = '1q2w3e4r!';
+import { generateTempPassword } from '@/lib/temp-password';
 
 function getAdminApp() {
   if (getApps().length > 0) return getApp();
@@ -49,8 +49,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: '해당 이메일의 Firebase Auth 계정을 찾을 수 없습니다.' }, { status: 404 });
     }
 
-    if (resetPassword) {
-      await auth.updateUser(authUser.uid, { password: RESET_PASSWORD, disabled: false });
+    const tempPassword = resetPassword ? generateTempPassword() : undefined;
+    if (tempPassword) {
+      await auth.updateUser(authUser.uid, { password: tempPassword, disabled: false });
     } else {
       await auth.updateUser(authUser.uid, { disabled: false });
     }
@@ -80,7 +81,7 @@ export async function POST(req: NextRequest) {
       await placeholderRef.delete();
     }
 
-    return NextResponse.json({ ok: true, uid: authUser.uid, password: resetPassword ? RESET_PASSWORD : undefined });
+    return NextResponse.json({ ok: true, uid: authUser.uid, password: tempPassword });
   } catch (e: any) {
     console.error('[link-auth] 실패:', e);
     return NextResponse.json({ error: '서버 오류가 발생했습니다.' }, { status: 500 });

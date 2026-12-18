@@ -15,7 +15,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 
 function getAdminApp() {
   if (getApps().length > 0) return getApp();
@@ -24,7 +24,7 @@ function getAdminApp() {
   return initializeApp({ credential: cert(JSON.parse(raw) as ServiceAccount) });
 }
 
-let _transporter: nodemailer.Transporter | null = null;
+let _transporter: Transporter | null = null;
 function transporter() {
   if (!_transporter) {
     const user = process.env.GMAIL_USER;
@@ -36,6 +36,23 @@ function transporter() {
 }
 
 const APP_URL = 'https://insung-pms-730719313936.asia-northeast3.run.app';
+
+// 남용 방지 — 로그인 사용자라도 이 경로로 사내 메일을 대량 발송하지 못하도록 호출자별 횟수 제한.
+// (인스턴스 메모리 기준이라 인스턴스가 여러 개면 한도가 그만큼 늘지만, 스팸성 대량 발송은 막는다.)
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+const RATE_MAX = 300;   // 전 직원 공지(약 100명)·일괄 결재 알림을 막지 않는 수준
+const rateLog = new Map<string, number[]>();
+function rateLimited(uid: string): boolean {
+  const now = Date.now();
+  const recent = (rateLog.get(uid) ?? []).filter(t => now - t < RATE_WINDOW_MS);
+  if (recent.length >= RATE_MAX) { rateLog.set(uid, recent); return true; }
+  recent.push(now);
+  rateLog.set(uid, recent);
+  if (rateLog.size > 5000) rateLog.clear();   // 메모리 상한
+  return false;
+}
+const MAX_TITLE = 200;
+const MAX_MESSAGE = 1000;
 
 export async function POST(req: NextRequest) {
   try {
@@ -56,9 +73,12 @@ export async function POST(req: NextRequest) {
       if (!inviteToken || typeof inviteToken !== 'string') {
         return NextResponse.json({ error: 'bad request' }, { status: 400 });
       }
-    } else if (!title || !message) {
+    } else if (!title || !message || typeof title !== 'string' || typeof message !== 'string'
+      || (link !== undefined && link !== null && (typeof link !== 'string' || link.length > 300))) {
       return NextResponse.json({ error: 'bad request' }, { status: 400 });
     }
+    // 초대 메일(HR 전용)은 제외하고 호출자별 횟수 제한
+    if (!isInvite && rateLimited(caller.uid)) return NextResponse.json({ error: 'too many requests' }, { status: 429 });
 
     const db = getFirestore(app);
 
@@ -113,8 +133,8 @@ export async function POST(req: NextRequest) {
       subject: '[INSUNG PMS] 새로운 알림이 업데이트 되었습니다.',
       html: [
         '<div style="font-family:Apple SD Gothic Neo,Malgun Gothic,sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e5e7eb;border-radius:12px">',
-        `<h2 style="font-size:16px;color:#111827;margin:0 0 12px">${escapeHtml(String(title))}</h2>`,
-        `<p style="font-size:14px;color:#374151;line-height:1.6;white-space:pre-wrap;margin:0 0 20px">${escapeHtml(String(message))}</p>`,
+        `<h2 style="font-size:16px;color:#111827;margin:0 0 12px">${escapeHtml(String(title).slice(0, MAX_TITLE))}</h2>`,
+        `<p style="font-size:14px;color:#374151;line-height:1.6;white-space:pre-wrap;margin:0 0 20px">${escapeHtml(String(message).slice(0, MAX_MESSAGE))}</p>`,
         `<a href="${url}" style="display:inline-block;background:#2563eb;color:#fff;font-size:13px;font-weight:600;padding:10px 18px;border-radius:8px;text-decoration:none">INSUNG PMS에서 확인하기</a>`,
         '<p style="font-size:11px;color:#9ca3af;margin:20px 0 0">본 메일은 INSUNG PMS 시스템에서 자동 발송된 <b>발신전용</b> 메일입니다. 회신은 처리되지 않습니다.</p>',
         '</div>',
