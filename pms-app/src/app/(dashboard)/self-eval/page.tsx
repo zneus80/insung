@@ -77,6 +77,7 @@ export default function SelfEvalPage() {
   const [abandoned, setAbandoned] = useState<Goal[]>([]); // 포기 확정 핵심목표 (배지·제목만)
   const [starred, setStarred] = useState<Starred[]>([]); // 별표 일반업무
   const [wtDocs, setWtDocs] = useState<WeeklyTask[]>([]);   // 본인 분해 문서 — 자기평가 별표 목록 계산용
+  const [orgNameById, setOrgNameById] = useState<Record<string, string>>({}); // 업무 찾기 — 여러 팀 문서가 섞일 때 팀 이름 표시
   const [teamDocs, setTeamDocs] = useState<WeeklyTask[]>([]); // 팀 전체 원본 — 업무 찾기 팝업용
   const [nameById, setNameById] = useState<Record<string, string>>({});
   const [findOpen, setFindOpen] = useState(false);       // 업무 찾기 팝업
@@ -100,14 +101,16 @@ export default function SelfEvalPage() {
     if (!userProfile) return;
     setLoading(true);
     try {
-      const [goalsList, wtDocsRaw, teamDocsRaw, allUsers, innovAll, se] = await Promise.all([
+      const [goalsList, wtDocsRaw, teamDocsRaw, allUsers, innovAll, se, orgList] = await Promise.all([
         getGoalsByUser(userProfile.id, year),
         getWeeklyTasksByMembersAndYear([{ id: userProfile.id, organizationId: userProfile.organizationId }], year),
         getScopeTeamWeeklyTasksByYear(userProfile.id, userProfile.organizationId, year),
         getAllUsers(),
         listInnovationActivitiesByUser(userProfile.id),
         getSelfEvaluation(userProfile.id, year),
+        getOrganizations().catch(() => []),
       ]);
+      setOrgNameById(Object.fromEntries(orgList.map(o => [o.id, o.name])));
       const completed = goalsList.filter(g => g.status === 'COMPLETED');
       setGoals(completed);
       // 포기 확정 핵심목표 (임원 승인 + 조직변경 자동포기 제외) — 배지·제목만 표기
@@ -169,6 +172,8 @@ export default function SelfEvalPage() {
     () => buildGeneralByWeek(teamDocs, userProfile?.id ?? '', nameById),
     [teamDocs, userProfile?.id, nameById],
   );
+  // 책임 조직이 여럿(겸임·산하 팀)이라 여러 팀 문서가 함께 나올 때만 팀 이름을 붙인다
+  const multiOrgFind = useMemo(() => new Set(teamDocs.map(d => d.organizationId)).size > 1, [teamDocs]);
   // 팀장(팀장 역할 본부장·사업소장 포함)은 다른 사람이 쓴 일반업무도 본인의 주요 일반업무로 지정할 수 있다
   const canStarOthers = userProfile?.role === 'TEAM_LEAD';
 
@@ -532,6 +537,9 @@ export default function SelfEvalPage() {
                 <div key={`${row.orgId}_${row.week}`} className="space-y-1.5">
                   <p className="text-xs font-semibold text-gray-500">
                     {year}년 {row.week}주차 <span className="font-normal text-gray-400">({fmtShort(row.weekStart)} ~ {fmtShort(row.weekEnd)})</span>
+                    {multiOrgFind && orgNameById[row.orgId] && (
+                      <span className="ml-1.5 rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">{orgNameById[row.orgId]}</span>
+                    )}
                   </p>
                   <div className="rounded-lg border border-gray-100 divide-y divide-gray-50 overflow-hidden">
                     {row.items.map(item => {

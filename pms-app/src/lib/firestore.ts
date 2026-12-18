@@ -913,12 +913,24 @@ export async function upsertSelfEvaluation(
   //  1) data.organizationId (호출 측이 명시) → 시즌 정확도 보장
   //  2) 기존 doc 의 organizationId (다년도 — 작성 시점 조직 보존)
   //  3) 본인 현재 조직 (최초 신규 작성)
+  //
+  // 평가 조직은 '개인평가 문서(IE)'가 기준이다. 조직 이동 때 HR 이 "평가는 기존 조직 기준 유지"를 고르면
+  // IE 는 이전 조직에 남는데, 예전에는 자기평가를 저장할 때마다 현재 소속으로 덮어써서
+  // 자기평가와 개인평가의 조직(=열람 대상)이 서로 달라졌다. → 이미 정해진 조직이 있으면 저장으로 바꾸지 않는다.
+  //  1) 당해 IE 의 organizationId  2) 기존 자기평가 doc 의 organizationId
+  //  3) 호출 측이 넘긴 organizationId(최초 작성)  4) 본인 현재 조직
   const existingData = existing.exists() ? existing.data() : null;
+  let ieOrgId: string | undefined;
+  try { ieOrgId = (await getIndividualEvaluation(userId, year))?.organizationId || undefined; }
+  catch (e) { console.warn('[자기평가] 개인평가 조직 조회 실패 — 기존 값 기준으로 진행:', e); }
   const orgIdForAcl =
-    data.organizationId ??
+    ieOrgId ??
     (existingData?.organizationId as string | undefined) ??
+    data.organizationId ??
     (await getUser(userId))?.organizationId ??
     '';
+  // 저장 payload 의 organizationId 는 위에서 정한 값으로 고정
+  data = { ...data, ...(orgIdForAcl ? { organizationId: orgIdForAcl } : {}) };
   const viewableBy = orgIdForAcl
     ? await computeViewableBy(userId, orgIdForAcl)
     : [userId];
@@ -926,7 +938,6 @@ export async function upsertSelfEvaluation(
   if (existing.exists()) {
     await updateDoc(doc(db, COLLECTIONS.SELF_EVALUATIONS, id), {
       ...data,
-      ...(orgIdForAcl && !existingData?.organizationId ? { organizationId: orgIdForAcl } : {}),
       ...(data.submittedAt ? { submittedAt: Timestamp.fromDate(data.submittedAt) } : {}),
       viewableBy,
       updatedAt: serverTimestamp(),
