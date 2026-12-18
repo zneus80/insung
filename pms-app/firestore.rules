@@ -129,8 +129,12 @@ service cloud.firestore {
         resource.data.leaderId == request.auth.uid ||
         resource.data.memberId == request.auth.uid
       );
-      allow write: if isAuthenticated() && (
-        resource == null ||
+      // 생성은 본인이 당사자(leader 또는 member)인 대화만 — 기존에는 남의 이름으로 대화를 만들 수 있었음.
+      allow create: if isAuthenticated() && (
+        request.resource.data.leaderId == request.auth.uid ||
+        request.resource.data.memberId == request.auth.uid
+      );
+      allow update, delete: if isAuthenticated() && (
         resource.data.leaderId == request.auth.uid ||
         resource.data.memberId == request.auth.uid
       );
@@ -226,8 +230,11 @@ service cloud.firestore {
         get(/databases/$(database)/documents/oneOnOnes/$(id)).data.leaderId == request.auth.uid ||
         get(/databases/$(database)/documents/oneOnOnes/$(id)).data.memberId == request.auth.uid
       );
-      allow create: if isAuthenticated();
-      allow update: if isAuthenticated();
+      // 질문·답변 작성도 대화 당사자만(기존: 로그인한 누구나 남의 1on1 에 글을 쓸 수 있었음)
+      allow create, update: if isAuthenticated() && (
+        get(/databases/$(database)/documents/oneOnOnes/$(id)).data.leaderId == request.auth.uid ||
+        get(/databases/$(database)/documents/oneOnOnes/$(id)).data.memberId == request.auth.uid
+      );
     }
 
     // 부문/공장 등급 변경 이력
@@ -303,14 +310,9 @@ service cloud.firestore {
         // 레거시 본인 문서
         resource.data.userId == request.auth.uid
         ||
-        // 팀장·임원이 leadComments 만 추가 — 본문·소유권 불변
-        (
-          request.resource.data.organizationId == resource.data.organizationId &&
-          request.resource.data.year           == resource.data.year           &&
-          request.resource.data.weekNumber     == resource.data.weekNumber     &&
-          request.resource.data.hasDoneItems   == resource.data.hasDoneItems   &&
-          request.resource.data.willDoItems    == resource.data.willDoItems
-        )
+        // 그 외(타 팀 팀장·임원 등 열람자): 코멘트(leadComments)만 변경 가능.
+        //   기존 조건은 '업무 항목만 안 바뀌면' 통과라서 타 팀 문서의 진척률(goalProgress) 등을 고칠 수 있었음.
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leadComments', 'updatedAt'])
       );
       allow delete: if isAuthenticated() && (
         resource.data.organizationId == userOrg() ||

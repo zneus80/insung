@@ -1,5 +1,6 @@
 export const dynamic = 'force-dynamic';
 
+import { verifySchedulerOidc } from '@/lib/scheduler-auth';
 import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, Firestore, Timestamp, FieldValue } from 'firebase-admin/firestore';
@@ -111,26 +112,9 @@ export async function POST(req: NextRequest) {
       }
       actorName = userData.name ?? decoded.email ?? '알 수 없음';
     } catch {
-      // OIDC 토큰 검증 — Cloud Scheduler 서비스 계정 (운영 시 별도 검증 로직 권장)
-      const expectedAud = process.env.SCHEDULER_OIDC_AUDIENCE;
-      const expectedEmail = process.env.SCHEDULER_SA_EMAIL;
-      if (!expectedAud || !expectedEmail) {
+      // Cloud Scheduler OIDC 토큰 — Google 공개키로 서명까지 검증(lib/scheduler-auth)
+      if (!(await verifySchedulerOidc(token))) {
         return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-      }
-      const parts = token.split('.');
-      if (parts.length !== 3) return NextResponse.json({ error: 'invalid token' }, { status: 401 });
-      const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString());
-      if (payload.iss !== 'https://accounts.google.com') {
-        return NextResponse.json({ error: 'invalid issuer' }, { status: 401 });
-      }
-      if (payload.email !== expectedEmail) {
-        return NextResponse.json({ error: 'invalid email' }, { status: 401 });
-      }
-      if (payload.aud !== expectedAud) {
-        return NextResponse.json({ error: 'invalid audience' }, { status: 401 });
-      }
-      if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
-        return NextResponse.json({ error: 'token expired' }, { status: 401 });
       }
       isSystem = true;
     }

@@ -28,6 +28,7 @@ import { approverTitle } from '@/lib/approval-filters';
 import { compareUserByRoleHire } from '@/lib/user-sort';
 import { isEvalUnitOrg, nearestEvalUnitId } from '@/lib/org-eval';
 import { getPmIds, getPerformerIds } from '@/lib/innovation';
+import { isUnder6mAtYearEnd } from '@/lib/tenure';
 import Header from '@/components/layout/Header';
 import { useEvalPeriod, EvalPeriodNotice } from '@/components/evaluation/EvalPeriodGate';
 import YearLockBanner from '@/components/layout/YearLockBanner';
@@ -331,14 +332,32 @@ function ExecutiveEvalView() {
     return assignedMembers(rootId, grade).length;
   }
 
+  // 평가 제외 대상 — 평가연도 말 기준 입사 6개월 미만(하반기 입사자). 자기평가를 작성할 수 없고 조직평가 인원(쿼터)에서도
+  //  빠지므로, 등급 배정·확정 집계에서 제외한다. (명단에는 남겨 육성면담서 확인은 가능)
+  //  기존에는 이들이 '미배정'으로 남아 평가단위 전체 확정이 막혔음.
+  function isEvalExempt(m: User): boolean {
+    return isUnder6mAtYearEnd(m.hireDate, year);
+  }
+  /** 평가단위(rootId)의 평가 대상 인원 — 제외 대상 뺀 명단 */
+  function evalTargetsOf(rootId: string): User[] {
+    return members.filter(m => unitByOrg[m.organizationId] === rootId && !isEvalExempt(m));
+  }
+
+  // '본부 확정(1차)' 여부 — status=HQ_REVIEWED 는 '본부장(팀장 역할) 2차 의견 제출'에도 쓰이므로
+  //  본부 확정 표식(unitConfirmedBy)이 있을 때만 확정으로 본다. 표식 없는 HQ_REVIEWED 는 '의견 단계'(배정 가능).
+  //  (기존: status 만 보아, 본부장이 의견을 내면 임원이 등급을 배정할 수 없게 막혔음)
+  function isUnitConfirmedEval(ie?: IndividualEvaluation): boolean {
+    return ie?.status === 'HQ_REVIEWED' && !!ie.unitConfirmedBy;
+  }
+
   // 평가 단위 진행 현황 — 배정/본부확정/최종확정 인원 집계 (버튼 활성·라벨 판단)
   function divisionStats(rootId: string): { total: number; assigned: number; unitConfirmed: number; finalized: number } {
-    const list = members.filter(m => unitByOrg[m.organizationId] === rootId);
+    const list = evalTargetsOf(rootId);
     let assigned = 0, unitConfirmed = 0, finalized = 0;
     for (const m of list) {
       const ie = indivEvals[m.id];
       if (ie?.execGrade) assigned++;
-      if (ie?.status === 'HQ_REVIEWED') unitConfirmed++;
+      if (isUnitConfirmedEval(ie)) unitConfirmed++;
       if (ie?.status === 'EXEC_CONFIRMED' || ie?.status === 'PUBLISHED') finalized++;
     }
     return { total: list.length, assigned, unitConfirmed, finalized };
@@ -366,10 +385,11 @@ function ExecutiveEvalView() {
   function canAssignMember(m: User): boolean {
     const role = roleOfMember(m);
     if (role !== 'SOLE' && role !== 'UNIT') return false;
+    if (isEvalExempt(m)) return false; // 하반기 입사자 — 평가 제외
     if (!isMemberReadyForEval(m.id)) return false; // 자기평가·육성면담서 미제출이면 배정 불가
     const s = indivEvals[m.id]?.status;
-    // 본부 확정(HQ_REVIEWED)·최종 확정(EXEC_CONFIRMED/PUBLISHED) 이후엔 수정 불가
-    return s !== 'HQ_REVIEWED' && s !== 'EXEC_CONFIRMED' && s !== 'PUBLISHED';
+    // 본부 확정·최종 확정(EXEC_CONFIRMED/PUBLISHED) 이후엔 수정 불가
+    return !isUnitConfirmedEval(indivEvals[m.id]) && s !== 'EXEC_CONFIRMED' && s !== 'PUBLISHED';
   }
 
   // 개인 등급 '배정' — 임시 저장(편집 가능). 단위 확정/최종 확정 전까지는 status 를 올리지 않는다.
@@ -411,15 +431,15 @@ function ExecutiveEvalView() {
     if (!quotaByUnit[rootId]) { toast.error('조직 평가 등급(쿼터)이 확정되지 않았습니다.'); return; }
     const role = roleByUnit[rootId];
     const orgName = allOrgs.find(o => o.id === rootId)?.name ?? '';
-    const list = members.filter(m => unitByOrg[m.organizationId] === rootId);
+    const list = evalTargetsOf(rootId);
 
     if (role === 'FINAL') {
-      const notConfirmed = list.filter(m => indivEvals[m.id]?.status !== 'HQ_REVIEWED' && indivEvals[m.id]?.status !== 'EXEC_CONFIRMED' && indivEvals[m.id]?.status !== 'PUBLISHED');
+      const notConfirmed = list.filter(m => !isUnitConfirmedEval(indivEvals[m.id]) && indivEvals[m.id]?.status !== 'EXEC_CONFIRMED' && indivEvals[m.id]?.status !== 'PUBLISHED');
       if (notConfirmed.length > 0) { toast.error(`본부 확정 대기 중입니다. (미확정 ${notConfirmed.length}명) 본부 임원의 본부 확정 후 최종 확정할 수 있습니다.`); return; }
       if (!confirm(`${orgName} ${list.length}명의 평가를 최종 확정합니다.\n최종 확정 후에는 수정하려면 HR 관리자가 쿼터를 재조정해야 합니다.\n진행하시겠습니까?`)) return;
       setFinalizing(rootId);
       try {
-        const targets = list.filter(m => indivEvals[m.id]?.status === 'HQ_REVIEWED');
+        const targets = list.filter(m => isUnitConfirmedEval(indivEvals[m.id]));
         await Promise.all(targets.map(m => {
           const ie = indivEvals[m.id]!;
           return upsertIndividualEvaluation(m.id, year, {
@@ -452,7 +472,7 @@ function ExecutiveEvalView() {
     try {
       const targets = list.filter(m => {
         const s = indivEvals[m.id]?.status;
-        return s !== 'EXEC_CONFIRMED' && s !== 'PUBLISHED' && s !== 'HQ_REVIEWED';
+        return s !== 'EXEC_CONFIRMED' && s !== 'PUBLISHED' && !isUnitConfirmedEval(indivEvals[m.id]);
       });
       await Promise.all(targets.map(m => {
         const ie = indivEvals[m.id]!;
@@ -477,7 +497,7 @@ function ExecutiveEvalView() {
     if (!userProfile) return;
     if (locked) { toast.error(`${year}년은 확정된 연도입니다.`); return; }
     const orgName = allOrgs.find(o => o.id === rootId)?.name ?? '';
-    const list = members.filter(m => unitByOrg[m.organizationId] === rootId && indivEvals[m.id]?.status === 'HQ_REVIEWED');
+    const list = evalTargetsOf(rootId).filter(m => isUnitConfirmedEval(indivEvals[m.id]));
     if (list.length === 0) { toast.error('본부 확정된 인원이 없어 수정요청할 수 없습니다.'); return; }
     const comment = window.prompt(`${orgName} 본부 임원에게 전달할 수정 의견을 입력하세요. (전체 인원 재검토 요청)`);
     if (comment === null) return;
@@ -486,6 +506,7 @@ function ExecutiveEvalView() {
       await Promise.all(list.map(m => upsertIndividualEvaluation(m.id, year, {
         organizationId: m.organizationId,
         status: 'LEAD_REVIEWED',
+        unitConfirmedBy: '', // 본부 확정 표식 해제 — 이후 본부장 의견(HQ_REVIEWED)이 다시 들어와도 '확정'으로 오인되지 않게
         reviseComment: comment.trim(),
         reviseBy: userProfile.id,
         reviseAt: new Date(),
@@ -766,7 +787,7 @@ function ExecutiveEvalView() {
                     const memberQuota = quotaOfMember(member); // 멤버 소속 평가단위 쿼터(없으면 null = 미확정)
                     const memberRole = roleOfMember(member);          // SOLE/UNIT/FINAL
                     const canAssign = canAssignMember(member);        // 등급 배정·수정 가능 여부
-                    const isUnitConfirmed = ie?.status === 'HQ_REVIEWED'; // 본부 확정(1차) 완료
+                    const isUnitConfirmed = isUnitConfirmedEval(ie); // 본부 확정(1차) 완료
                     const isFinalView = memberRole === 'FINAL';        // 부문 임원(최종 확정자) 시점 — 읽기 전용
                     return (
                       <div className="rounded-xl border bg-white p-5 space-y-5">
@@ -810,7 +831,12 @@ function ExecutiveEvalView() {
                             {isFinalView ? '배정 등급 (본부 임원)' : `${userProfile?.position || '임원'} 등급 배정`}
                             {isConfirmed ? <span className="text-green-600"> · 최종 확정</span> : isUnitConfirmed && <span className="text-indigo-500"> · 본부 확정(부문 최종 대기)</span>}
                           </p>
-                          {!isConfirmed && !isUnitConfirmed && !isMemberReadyForEval(member.id) && (
+                          {isEvalExempt(member) && (
+                            <div className="rounded-lg bg-gray-50 border border-gray-200 px-3 py-2 text-xs text-gray-600">
+                              <b>평가 제외 대상</b>입니다. ({year}년 말 기준 입사 6개월 미만 — 등급 배정·확정 인원에 포함되지 않습니다.)
+                            </div>
+                          )}
+                          {!isEvalExempt(member) && !isConfirmed && !isUnitConfirmed && !isMemberReadyForEval(member.id) && (
                             <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-700">
                               평가 대상자가 <b>자기평가·육성면담서</b>를 모두 제출해야 등급을 배정할 수 있습니다.
                               (자기평가 {selfEvals[member.id]?.status === 'SUBMITTED' ? '제출✓' : '미제출'} · 육성면담서 {mentoringForms[member.id]?.status === 'SUBMITTED' ? '제출✓' : '미제출'})
@@ -859,6 +885,8 @@ function ExecutiveEvalView() {
                               isUnitConfirmed
                                 ? <span className="text-xs text-indigo-600 font-medium">본부 확정됨 · 상단 ‘최종 확정’으로 확정하세요</span>
                                 : <span className="text-xs text-gray-400">본부 임원의 본부 확정 대기 중</span>
+                            ) : isEvalExempt(member) ? (
+                              <span className="text-xs text-gray-500 font-medium">평가 제외 대상</span>
                             ) : !isMemberReadyForEval(member.id) ? (
                               <span className="text-xs text-amber-600 font-medium">자기평가·육성면담서 제출 후 배정 가능</span>
                             ) : !canAssign ? (

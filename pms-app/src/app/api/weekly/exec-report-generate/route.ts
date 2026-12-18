@@ -1,6 +1,7 @@
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300; // 임원 수만큼 AI 호출 — 여유 타임아웃
 
+import { verifySchedulerOidc } from '@/lib/scheduler-auth';
 import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
@@ -103,18 +104,8 @@ export async function POST(req: NextRequest) {
       if (!userData?.isHrMaster) return NextResponse.json({ error: 'forbidden: HR master required' }, { status: 403 });
       authed = true;
     } catch {
-      const expectedAud = process.env.SCHEDULER_OIDC_AUDIENCE;
-      const expectedEmail = process.env.SCHEDULER_SA_EMAIL;
-      if (expectedAud && expectedEmail) {
-        const parts = token.split('.');
-        if (parts.length === 3) {
-          const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString());
-          if (payload.iss === 'https://accounts.google.com' && payload.email === expectedEmail
-            && payload.aud === expectedAud && (!payload.exp || payload.exp >= Math.floor(Date.now() / 1000))) {
-            authed = true;
-          }
-        }
-      }
+      // Cloud Scheduler OIDC 토큰 — Google 공개키로 서명까지 검증(lib/scheduler-auth)
+      authed = await verifySchedulerOidc(token);
     }
     if (!authed) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
 

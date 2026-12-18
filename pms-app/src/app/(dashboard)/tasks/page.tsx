@@ -1158,6 +1158,8 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
       const w = getISOWeek(at instanceof Date ? at : new Date(at));
       return viewedKey <= (w.year * 100 + w.week);
     }).map(g => g.id));
+    // 진척률은 Firestore 문서에서 온 값 — 숫자가 아닌 값(문자열 등)이 인쇄 HTML 에 그대로 들어가지 않도록 숫자로 고정
+    const pctNum = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0; };
     const coreCell = (items: SimpleTaskItem[], showPct: boolean) => {
       const goalIds = [...new Set(items.filter(i => i.goalId && visibleGoalIds.has(i.goalId)).map(i => i.goalId!))]
         // 화면(핵심목표)과 동일 순서로 정렬 — Has Done/Will Do 순서 어긋남 방지
@@ -1165,7 +1167,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
       if (!goalIds.length) return '<span class="empty">—</span>';
       return goalIds.map(gid => {
         const gItems = items.filter(i => i.goalId === gid);
-        const pct = showPct ? ` <span class="pct">진척률 (${goalProgress[gid] ?? progressById.get(gid) ?? 0}) %</span>` : '';
+        const pct = showPct ? ` <span class="pct">진척률 (${pctNum(goalProgress[gid] ?? progressById.get(gid) ?? 0)}) %</span>` : '';
         return `<div class="g"><div class="gt">${esc(titleById.get(gid) ?? '핵심목표')}${pct}</div><ul>${gItems.map(itemLi).join('')}</ul></div>`;
       }).join('');
     };

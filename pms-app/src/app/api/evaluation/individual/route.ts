@@ -31,6 +31,7 @@ import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-a
 import { getFirestore, Firestore, Timestamp } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import { computeEvalReadScopeOrgIds } from '@/lib/eval-authz';
+import { leadsAnyEvalUnit } from '@/lib/org-eval';
 import type { Organization } from '@/types';
 
 const COLLECTION = 'individualEvaluations';
@@ -142,11 +143,28 @@ export async function POST(req: NextRequest) {
       }
       return publishedCache;
     }
-    // HR·CEO 가 아니면, 결과에 섞인 '본인 문서'는 항상 마스킹(팀장이 자기 조직 스코프로 자기 평가를 받아가는 경우 포함)
+    // HR·CEO 가 아니면:
+    //  · 결과에 섞인 '본인 문서'는 항상 마스킹(팀장이 자기 조직 스코프로 자기 평가를 받아가는 경우 포함)
+    //  · 임원(등급 배정·확정자)이 아닌 평가자(팀장·본부장)에게는 공개 전 '임원 배정/확정 등급'을 주지 않는다
+    //    (§6-1: 평가확정된 개인의 등급·배정 현황은 팀원·팀장·본부장에게 비노출). 상태(status)와 본인이 쓴 의견은 유지.
     async function protectSelf(list: any[]): Promise<any[]> {
-      if (allAccess || !list.some(e => e.userId === uid)) return list;
+      if (allAccess || list.length === 0) return list;
+      // 등급 배정·확정자 = 임원 역할 또는 평가단위 조직의 리더(임원이 아닌 본부장·팀장이 평가단위를 맡은 경우 포함)
+      let hideExec = requester.role !== 'EXECUTIVE';
+      if (hideExec) {
+        const orgs = await loadAllOrgs(db);
+        if (leadsAnyEvalUnit(uid, orgs)) hideExec = false;
+      }
+      if (!hideExec && !list.some(e => e.userId === uid)) return list;
       const pub = await isPublished();
-      return list.map(e => (e.userId === uid ? maskForSelf(e, pub) : e));
+      return list.map(e => {
+        if (e.userId === uid) return maskForSelf(e, pub);
+        if (hideExec && !pub) {
+          const { execGrade, execComment, execConfirmedBy, execConfirmedAt, unitConfirmedBy, unitConfirmedAt, reviseComment, reviseBy, reviseAt, ...rest } = e;
+          return rest;
+        }
+        return e;
+      });
     }
     // 조직 스코프는 필요할 때만 계산 (allAccess 면 불필요)
     let scope: Set<string> | null = null;

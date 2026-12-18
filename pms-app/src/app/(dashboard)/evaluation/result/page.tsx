@@ -119,6 +119,16 @@ function TeamMembersResultView({ year }: { year: number }) {
   const [indivEvals, setIndivEvals] = useState<Record<string, IndividualEvaluation>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [isHQHead, setIsHQHead] = useState(false);
+  // 해당 연도 개인평가결과 공개 여부(evaluationPeriods.isPublished) — §6-1: 공개 후에만 등급 노출
+  const [periodPublished, setPeriodPublished] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    setPeriodPublished(false);
+    getDoc(doc(db, 'evaluationPeriods', `${year}`))
+      .then(snap => { if (alive) setPeriodPublished(snap.exists() && snap.data().isPublished === true); })
+      .catch(() => { if (alive) setPeriodPublished(false); });
+    return () => { alive = false; };
+  }, [year]);
   const [teamTabs, setTeamTabs] = useState<Organization[]>([]);
   const [activeTeamTabId, setActiveTeamTabId] = useState<string>('');
 
@@ -233,7 +243,9 @@ function TeamMembersResultView({ year }: { year: number }) {
           filteredMembers.map(member => {
             const ie = indivEvals[member.id];
             const isOpen = expanded[member.id] ?? false;
-            const isPublished = ie?.status === 'PUBLISHED';
+            // 공개 = HR 의 결과 공개 + 해당 인원 최종 확정. (기존: status==='PUBLISHED' 만 봤는데 이 상태를 기록하는 곳이 없어
+            //  공개 후에도 전원 '비공개'로 표시됐음)
+            const isPublished = periodPublished && (ie?.status === 'EXEC_CONFIRMED' || ie?.status === 'PUBLISHED');
             return (
               <div key={member.id} className="rounded-xl border bg-white overflow-hidden">
                 <button
