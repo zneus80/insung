@@ -1,5 +1,6 @@
 'use client';
 
+import { toCarriedItem, mergeCarriedItems, sameItemList } from '@/lib/weekly-carry';
 import { useEffect, useState, useRef, useCallback, Fragment } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
@@ -794,8 +795,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
             const prev = prevWeek(year, week);
             const prevWt = await getTeamWeeklyTask(orgId, prev.year, prev.week);
             const carried: SimpleTaskItem[] = (prevWt?.willDoItems ?? [])
-              .map(i => ({ ...i, id: crypto.randomUUID(), carriedFromId: i.id }))
-              .map(i => (preActive ? asGeneral(i) : i)); // 활성 전 연도로 이월 시 목표 연결 해제
+              .map(i => toCarriedItem(i, x => (preActive ? asGeneral(x) : x))); // 활성 전 연도로 이월 시 목표 연결 해제
             if (carried.length > 0) {
               await upsertTeamWeeklyTask(orgId, year, week, start, end, carried, [], {});
               toast.success(`지난 주 계획 ${carried.length}개를 이번 주 실적으로 불러왔습니다.`);
@@ -841,16 +841,11 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
           const nxt = nextWeek(year, week);
           const nextWt = await getTeamWeeklyTask(orgId, nxt.year, nxt.week);
           if (nextWt) {
-            const nxtKept = (nextWt.hasDoneItems ?? []).filter(i => !i.carriedFromId);
-            const nxtCarried: SimpleTaskItem[] = wd
-              .map(i => ({ ...i, id: crypto.randomUUID(), carriedFromId: i.id }))
-              .map(i => (nxt.year > activeYear ? asGeneral(i) : i)); // 다음 주가 활성 전 연도면 목표 연결 해제
-            const merged = [...nxtCarried, ...nxtKept];
+            // 다음 주에서 손댄 이월 항목(실적 입력·별표)은 보존하고, 손대지 않은 항목만 이번 주 계획 변경을 따라간다.
             const prevHD = nextWt.hasDoneItems ?? [];
-            const same = prevHD.length === merged.length && prevHD.every((p, idx) =>
-              p.title === merged[idx].title && p.content === merged[idx].content &&
-              (p.important ?? false) === (merged[idx].important ?? false) && p.carriedFromId === merged[idx].carriedFromId);
-            if (!same) {
+            const merged = mergeCarriedItems(wd, prevHD,
+              x => (nxt.year > activeYear ? asGeneral(x) : x)); // 다음 주가 활성 전 연도면 목표 연결 해제
+            if (!sameItemList(prevHD, merged)) {
               const { start: nStart, end: nEnd } = getWeekRange(nxt.year, nxt.week);
               await upsertTeamWeeklyTask(orgId, nxt.year, nxt.week, nStart, nEnd, merged, nextWt.willDoItems ?? [], nextWt.goalProgress ?? {});
             }

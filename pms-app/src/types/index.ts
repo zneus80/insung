@@ -835,6 +835,8 @@ export interface SimpleTaskItem {
   important?: boolean;   // 중요(별표) 표시 — 인사평가 주간업무 카드에서 강조 (v0.76)
   /** 이월 마커 — 이전 주 willDo 에서 자동 이월된 hasDone 항목의 원본 item.id */
   carriedFromId?: string;
+  /** 이월 당시 원문 — 다음 주에서 이 항목을 수정했는지 판별(수정한 항목은 지난 주 재저장 시 덮어쓰지 않음) */
+  carriedBase?: { title: string; content: string };
   /** 핵심업무목표 연계 — 이 항목이 속한 Goal id. 없으면 '일반업무'. (주간↔목표 통합 v0.x) */
   goalId?: string;
   /** 입력자 — 팀 공유 주간보고에서 이 항목을 작성한 사용자 (v0.9 팀공유 개편) */

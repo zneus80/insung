@@ -415,6 +415,9 @@ export async function abandonActiveGoalsForUser(userId: string, approvedBy: stri
     // 이미 포기 확정(approvedBy 있는 ABANDONED) 또는 휴지통 처리된 것은 스킵
     if (data.status === 'ABANDONED' && data.approvedBy) return;
     if (data.trashedAt) return;
+    // 완료된 목표는 건드리지 않는다 — 자기평가·인사평가의 실적 근거(과거 연도 포함).
+    //  (기존: 주석과 달리 완료 목표까지 포기 처리·휴지통 이동되어 실적이 사라졌음)
+    if (data.status === 'COMPLETED') return;
     await updateDoc(d.ref, {
       status: 'ABANDONED',
       approvedBy,
