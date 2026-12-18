@@ -89,7 +89,7 @@ service cloud.firestore {
     // ⚠️ 셀프 승인 차단(2026-12): 기존에는 소유자·팀장 누구나 status·승인 기록을 자유롭게 쓸 수 있어
     //    본인 목표를 스스로 '승인됨'으로 만들 수 있었다.
     //  · 임원·CEO·HR: 제한 없음(임원은 소관 조직의 최종 결재자)
-    //  · 팀장: 타인 목표는 제한 없음(결재). 본인 목표는 아래 '소유자 규칙' 적용
+    //  · 팀장: 결재선 안(본인 팀·산하 조직)의 타인 목표만 결재. 본인 목표는 아래 '소유자 규칙' 적용
     //  · 소유자: 본인에게 허용된 상태 전이만, 승인 기록(*ApprovedBy)은 삭제·수정요청 원복만 가능
     //  · 같은 팀원·공동수행자(비소유자): 진행률·주간 정렬만
     match /goals/{goalId} {
@@ -187,9 +187,19 @@ service cloud.firestore {
           && (gNew().status == gOld().status || (gOld().status == 'APPROVED' && gNew().status == 'IN_PROGRESS'))
           && (gNew().get('progress', 0) == gOld().get('progress', 0) || gOld().status in ['APPROVED', 'IN_PROGRESS']);
       }
+      // 팀장의 결재 범위 — 다른 팀(다른 본부) 목표는 수정 불가
+      function leadInChain(orgId) {
+        return orgId == userOrg()
+          || isOrgLeader(orgId)
+          || isOrgLeader(orgParentId(orgId))
+          || isOrgLeader(orgParentId(orgParentId(orgId)));
+      }
       allow update: if isAuthenticated() && (
         goalPriv() ||
-        (isLead() && gOld().userId != request.auth.uid) ||
+        // 팀장: 결재선 안의 목표만(같은 조직이거나, 목표 조직·상위 2단계 조직의 책임자)
+        (isLead() && gOld().userId != request.auth.uid && leadInChain(gOld().organizationId)) ||
+        // 팀장: 가중치 배분 승인 — 팀원이 타 팀 공동수행자인 목표에도 그 팀원의 가중치를 반영해야 함
+        (isLead() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['weights', 'updatedAt'])) ||
         (gOld().userId == request.auth.uid && ownerUpdateOk()) ||
         ((gOld().organizationId == userOrg() || request.auth.uid in gOld().get('collaboratorIds', []))
           && progressOnlyOk())
