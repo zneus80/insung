@@ -64,6 +64,24 @@ function serializeEval(id: string, d: any) {
   };
 }
 
+/**
+ * 본인 평가 문서 마스킹 — 평가 대상자 본인에게는 '최종 등급·의견(exec*)만, 그것도 개인평가결과 공개 후에만' 보인다(§6·§6-1).
+ * 중간 단계(팀장·본부장) 등급/의견과 확정자 정보는 공개 후에도 본인에게 주지 않는다.
+ * 화면(evaluation/result)만 가리면 본인이 이 API 를 직접 호출해 공개 전 등급을 볼 수 있으므로 서버에서 제거한다.
+ * 자기평가 제출 흐름에 필요한 식별·상태 필드(id·organizationId·status 등)는 유지.
+ */
+function maskForSelf(e: any, published: boolean) {
+  const out: any = {
+    id: e.id, userId: e.userId, organizationId: e.organizationId, cycleYear: e.cycleYear,
+    status: e.status, createdAt: e.createdAt, updatedAt: e.updatedAt,
+  };
+  if (published) {
+    if (e.execGrade !== undefined) out.execGrade = e.execGrade;
+    if (e.execComment !== undefined) out.execComment = e.execComment;
+  }
+  return out;
+}
+
 interface Requester {
   uid: string;
   role: string;
@@ -115,6 +133,21 @@ export async function POST(req: NextRequest) {
     if (!Number.isFinite(year)) return NextResponse.json({ error: 'year 필요' }, { status: 400 });
 
     const allAccess = isAllAccess(requester);
+    // 본인 문서 마스킹용 — 해당 연도 개인평가결과 공개 여부(필요할 때 1회 조회)
+    let publishedCache: boolean | null = null;
+    async function isPublished(): Promise<boolean> {
+      if (publishedCache === null) {
+        const p = await db.collection('evaluationPeriods').doc(String(year)).get();
+        publishedCache = p.exists && p.data()?.isPublished === true;
+      }
+      return publishedCache;
+    }
+    // HR·CEO 가 아니면, 결과에 섞인 '본인 문서'는 항상 마스킹(팀장이 자기 조직 스코프로 자기 평가를 받아가는 경우 포함)
+    async function protectSelf(list: any[]): Promise<any[]> {
+      if (allAccess || !list.some(e => e.userId === uid)) return list;
+      const pub = await isPublished();
+      return list.map(e => (e.userId === uid ? maskForSelf(e, pub) : e));
+    }
     // 조직 스코프는 필요할 때만 계산 (allAccess 면 불필요)
     let scope: Set<string> | null = null;
     async function getScope(): Promise<Set<string>> {
@@ -134,10 +167,11 @@ export async function POST(req: NextRequest) {
         .get();
       const docs = snap.docs.map(d => serializeEval(d.id, d.data()));
       // 권한: 본인 OR HR/CEO OR 대상 평가의 조직이 내 스코프 내
-      if (targetUserId === uid || allAccess) return NextResponse.json({ evals: docs });
+      if (allAccess) return NextResponse.json({ evals: docs });
+      if (targetUserId === uid) return NextResponse.json({ evals: await protectSelf(docs) });
       const s = await getScope();
       const allowed = docs.filter(e => s.has(e.organizationId));
-      return NextResponse.json({ evals: allowed });
+      return NextResponse.json({ evals: await protectSelf(allowed) });
     }
 
     if (mode === 'org') {
@@ -152,7 +186,7 @@ export async function POST(req: NextRequest) {
         .where('cycleYear', '==', year)
         .get();
       const evals = snap.docs.map(d => serializeEval(d.id, d.data()));
-      return NextResponse.json({ evals });
+      return NextResponse.json({ evals: await protectSelf(evals) });
     }
 
     if (mode === 'all') {
@@ -162,7 +196,7 @@ export async function POST(req: NextRequest) {
       // 비-HR/CEO: 본인 스코프 조직 + 본인 평가만
       const s = await getScope();
       const evals = all.filter(e => e.userId === uid || s.has(e.organizationId));
-      return NextResponse.json({ evals });
+      return NextResponse.json({ evals: await protectSelf(evals) });
     }
 
     return NextResponse.json({ error: 'invalid mode' }, { status: 400 });

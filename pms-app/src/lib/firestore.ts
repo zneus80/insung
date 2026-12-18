@@ -1669,16 +1669,24 @@ export async function deleteOneOnOneQuestion(
 }
 
 // ─── 조직 평가 ────────────────────────────────
+// §6-1: 서버 프록시(/api/evaluation/org-grade) 경유. HR·CEO 는 전체, 그 외는 '조직평가결과 공개' 후
+//        본인 소속 상위 체인·본인 책임 조직의 확정 등급만 받는다(규칙상 직접 읽기는 HR·CEO 만).
 export async function getOrgEvaluations(year: number): Promise<OrganizationEvaluation[]> {
-  const snap = await getDocs(query(
-    collection(db, COLLECTIONS.ORG_EVALUATIONS),
-    where('cycleYear', '==', year),
-  ));
-  return snap.docs.map(d => ({
-    ...d.data(), id: d.id,
-    createdAt: fromTimestamp(d.data().createdAt) ?? new Date(),
-    updatedAt: fromTimestamp(d.data().updatedAt) ?? new Date(),
-    approvedAt: fromTimestamp(d.data().approvedAt),
+  const fbUser = auth.currentUser;
+  if (!fbUser) throw new Error('로그인이 필요합니다.');
+  const idToken = await fbUser.getIdToken();
+  const res = await fetch('/api/evaluation/org-grade', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ year }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error ?? '조직평가 조회 실패');
+  return ((data.evals ?? []) as any[]).map(e => ({
+    ...e,
+    createdAt: e.createdAt ? new Date(e.createdAt) : new Date(),
+    updatedAt: e.updatedAt ? new Date(e.updatedAt) : new Date(),
+    approvedAt: e.approvedAt ? new Date(e.approvedAt) : undefined,
   } as OrganizationEvaluation)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 }
 
@@ -3283,8 +3291,8 @@ export async function createNotification(data: CreateNotificationInput) {
     sendNotificationEmail({ userId: data.userId, title, message: data.message ?? '', link })
       .catch(() => { /* 무시 */ });
   }
-  // 상한 초과 시 오래된 것부터 정리 (백그라운드, 실패 무시)
-  trimNotifications(data.userId).catch(err => console.error('[알림] 정리 실패:', err));
+  // 상한 정리는 수신자 본인이 알림을 읽을 때 수행(getNotifications).
+  // 규칙상 알림 목록·삭제는 본인만 가능하므로, 발신자가 수신자 알림을 정리하려던 기존 호출은 항상 권한 오류였다.
 }
 
 async function trimNotifications(userId: string): Promise<void> {
@@ -3316,6 +3324,8 @@ export async function getNotifications(userId: string): Promise<AppNotification[
       createdAt: fromTimestamp(data.createdAt) ?? new Date(),
     } as AppNotification;
   });
+  // 상한 초과분 정리(본인 알림 — 백그라운드, 실패 무시)
+  if (snap.size > NOTIFICATION_CAP) trimNotifications(userId).catch(err => console.error('[알림] 정리 실패:', err));
   // 표시범위 잠금 ON 시: 제목·본문에 대상 인원 이름이 들어간 알림 숨김
   const hiddenNames = await getHiddenUserNames();
   if (!hiddenNames.length) return list;

@@ -1,0 +1,83 @@
+export const dynamic = 'force-dynamic';
+
+/**
+ * 조직평가등급 읽기 프록시 (§6-1).
+ *  - Firestore 규칙에서 orgEvaluations 직접 읽기는 HR·CEO 만 허용한다(기존: 로그인한 누구나 전 조직 등급 열람 가능).
+ *  - 그 외 사용자는 이 API 로만 읽는다:
+ *      · '조직평가결과 공개'(orgEvalPublish/{year}.published) 이전 → 빈 배열
+ *      · 공개 이후 → 본인 소속 조직의 상위 체인(팀→본부→부문) + 본인이 책임자인 조직의 평가만
+ *    즉, 남의 부문/공장 등급은 어떤 경우에도 내려가지 않는다.
+ */
+import { NextRequest, NextResponse } from 'next/server';
+import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
+import { getFirestore, Timestamp } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
+
+function getAdminApp() {
+  if (getApps().length > 0) return getApp();
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (!raw) throw new Error('FIREBASE_SERVICE_ACCOUNT_KEY 환경변수가 없습니다.');
+  return initializeApp({ credential: cert(JSON.parse(raw) as ServiceAccount) });
+}
+
+function iso(v: any): string | undefined {
+  if (!v) return undefined;
+  if (v instanceof Timestamp) return v.toDate().toISOString();
+  if (typeof v.toDate === 'function') return v.toDate().toISOString();
+  if (v instanceof Date) return v.toISOString();
+  return undefined;
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const app = getAdminApp();
+    const db = getFirestore(app);
+
+    const authHeader = req.headers.get('authorization') ?? '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    if (!token) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+    let uid: string;
+    try { uid = (await getAuth(app).verifyIdToken(token)).uid; }
+    catch { return NextResponse.json({ error: 'invalid token' }, { status: 401 }); }
+
+    const body = await req.json().catch(() => ({}));
+    const year = Number(body.year);
+    if (!Number.isFinite(year)) return NextResponse.json({ error: 'year 필요' }, { status: 400 });
+
+    const me = (await db.collection('users').doc(uid).get()).data();
+    if (!me || me.isActive === false) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
+    const allAccess = me.isHrAdmin === true || me.isHrMaster === true || me.role === 'HR_ADMIN' || me.role === 'CEO';
+
+    const snap = await db.collection('orgEvaluations').where('cycleYear', '==', year).get();
+    let docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+
+    if (!allAccess) {
+      const pub = await db.collection('orgEvalPublish').doc(String(year)).get();
+      if (!(pub.exists && pub.data()?.published === true)) return NextResponse.json({ evals: [] });
+
+      const orgSnap = await db.collection('organizations').get();
+      const orgs = new Map(orgSnap.docs.map(d => [d.id, d.data() as any]));
+      const allowed = new Set<string>();
+      // 본인 소속 조직의 상위 체인
+      let cur: string | null | undefined = me.organizationId;
+      for (let guard = 0; cur && guard < 20 && !allowed.has(cur); guard++) {
+        allowed.add(cur);
+        cur = orgs.get(cur)?.parentId;
+      }
+      // 본인이 책임자인 조직
+      orgs.forEach((o, id) => { if (o.leaderId === uid) allowed.add(id); });
+      docs = docs.filter(e => allowed.has(e.organizationId) && e.status === 'APPROVED');
+    }
+
+    const evals = docs.map(e => ({
+      ...e,
+      createdAt: iso(e.createdAt) ?? new Date().toISOString(),
+      updatedAt: iso(e.updatedAt) ?? new Date().toISOString(),
+      approvedAt: iso(e.approvedAt),
+    }));
+    return NextResponse.json({ evals });
+  } catch (err) {
+    console.error('[org-grade] 실패:', err);
+    return NextResponse.json({ error: 'internal error' }, { status: 500 });
+  }
+}

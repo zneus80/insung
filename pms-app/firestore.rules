@@ -138,7 +138,8 @@ service cloud.firestore {
 
     // 조직 평가
     match /orgEvaluations/{id} {
-      allow read: if isAuthenticated();
+      // §6-1: 직접 읽기는 HR·CEO 만. 그 외는 /api/evaluation/org-grade(공개 후·본인 소속 조직만) 경유.
+      allow read: if isHrAdmin() || isHrMaster() || isCeo();
       allow write: if isHrAdmin() || isCeo();
     }
 
@@ -150,11 +151,33 @@ service cloud.firestore {
     //  · 팀원·팀장·임원의 정상 조회는 전부 프록시 경유(스코프 적용)되므로 영향 없음.
     match /individualEvaluations/{id} {
       allow read: if isAuthenticated() && (isHrAdmin() || isHrMaster() || isCeo());
-      allow write: if isAuthenticated() && (
-        (resource == null && request.resource.data.userId == request.auth.uid) ||
-        (resource != null && resource.data.userId == request.auth.uid) ||
-        isLead() || isExec() || isCeo() || isHrAdmin()
+      // ⚠️ 쓰기 권한(2026-12 강화):
+      //  · 평가 대상자 본인: 자기평가 제출에 따른 '상태(status)·조직·ACL'만. 등급·의견·확정자 필드는 쓸 수 없다
+      //    (기존에는 본인이 자기 execGrade 를 직접 고칠 수 있었음). 팀장 의견 이후 단계에서는 상태도 못 되돌린다.
+      //  · 팀장·임원: 남의 평가만 작성(자기 자신의 평가 문서에는 평가자 권한 미적용 — 자가 채점 차단).
+      //  · 삭제: HR·CEO 만.
+      function evalSelfCreateOk() {
+        return request.resource.data.userId == request.auth.uid
+          && request.resource.data.keys().hasOnly(['userId', 'cycleYear', 'status', 'organizationId', 'viewableBy', 'createdAt', 'updatedAt'])
+          && request.resource.data.status in ['NOT_STARTED', 'SELF_SUBMITTED'];
+      }
+      function evalSelfUpdateOk() {
+        return resource.data.userId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'organizationId', 'viewableBy', 'updatedAt'])
+          && resource.data.get('status', 'NOT_STARTED') in ['NOT_STARTED', 'SELF_SUBMITTED']
+          && request.resource.data.status == 'SELF_SUBMITTED';
+      }
+      allow create: if isAuthenticated() && (
+        isCeo() || isHrAdmin() || isHrMaster() ||
+        ((isLead() || isExec()) && request.resource.data.userId != request.auth.uid) ||
+        evalSelfCreateOk()
       );
+      allow update: if isAuthenticated() && (
+        isCeo() || isHrAdmin() || isHrMaster() ||
+        ((isLead() || isExec()) && resource.data.userId != request.auth.uid && request.resource.data.userId == resource.data.userId) ||
+        evalSelfUpdateOk()
+      );
+      allow delete: if isCeo() || isHrAdmin() || isHrMaster();
     }
 
     // 자기평가 (docId = userId_year) — read 잠금 (옵션 E Phase 3):
@@ -209,7 +232,8 @@ service cloud.firestore {
 
     // 부문/공장 등급 변경 이력
     match /orgGradeHistories/{id} {
-      allow read: if isAuthenticated();
+      // 조직등급 변경 이력(등급 값 포함) — 조직평가 관리 화면(HR·CEO) 전용
+      allow read: if isHrAdmin() || isHrMaster() || isCeo();
       // 등급 결정 권한과 동일 — CEO + HR마스터
       allow create: if isCeo() || isHrMaster();
     }
@@ -234,8 +258,18 @@ service cloud.firestore {
     // 알림
     match /notifications/{id} {
       allow get: if isAuthenticated() && resource.data.userId == request.auth.uid;
-      allow list: if isAuthenticated();
-      allow create: if isAuthenticated();
+      // 목록도 본인 것만(쿼리에 where('userId','==',본인) 필수). 기존 'list: 로그인 누구나'는 전 직원 알림을 긁어갈 수 있었음.
+      allow list: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      // 생성은 남에게 보내는 알림 때문에 열어두되, 링크는 앱 내부 경로만 허용
+      // (외부 URL·javascript: 를 심어 클릭을 유도하는 피싱 방지. '//' 프로토콜 상대 URL 도 차단).
+      allow create: if isAuthenticated()
+        && request.resource.data.userId is string
+        && (
+          !('link' in request.resource.data)
+          || request.resource.data.link == ''
+          || (request.resource.data.link is string
+              && (request.resource.data.link == '/' || request.resource.data.link.matches('/[^/].*')))
+        );
       allow update: if isAuthenticated() && resource.data.userId == request.auth.uid;
       allow delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
     }
