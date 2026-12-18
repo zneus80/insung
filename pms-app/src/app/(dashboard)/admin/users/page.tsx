@@ -249,6 +249,7 @@ function UsersContent() {
       let hireApplied = 0;
       const failed: { row: number; reason: string }[] = [];
       const hireColMissing = C.hire < 0;
+      const orgSkipped: string[] = []; // 소속 변경을 건너뛴 기존 직원
 
       for (let i = 0; i < dataRows.length; i++) {
         const row = dataRows[i];
@@ -271,7 +272,18 @@ function UsersContent() {
         try {
           if (existingEmails.has(email)) {
             const existing = users.find(u => u.email.toLowerCase() === email)!;
-            await updateUser(existing.id, { name, role, organizationId, position: position || '', ...(hireDate ? { hireDate } : {}) });
+            // 기존 직원의 소속 변경은 일괄 등록에서 하지 않는다 — 진행 중 목표 처리·평가 이전 확인이 필요하므로
+            // 사용자 개별 수정에서만 가능. (소속이 비어 있던 직원의 최초 배정은 허용)
+            // 양식의 소속이 비었거나 없는 조직명이어도 기존 소속을 지우지 않는다.
+            const keepOrg = !!existing.organizationId;
+            if (keepOrg && organizationId !== existing.organizationId) {
+              orgSkipped.push(`${name}(${orgName || '소속 비어 있음'})`);
+            }
+            await updateUser(existing.id, {
+              name, role, position: position || '',
+              ...(keepOrg ? {} : { organizationId }),
+              ...(hireDate ? { hireDate } : {}),
+            });
           } else {
             // 사용자 정보만 저장 (초대는 별도로 진행)
             await createUser(crypto.randomUUID(), {
@@ -295,6 +307,13 @@ function UsersContent() {
         await load();
       }
       if (failed.length > 0) { toast.error(`${failed.length}건 실패`); }
+      if (orgSkipped.length > 0) {
+        const shown = orgSkipped.slice(0, 5).join(', ') + (orgSkipped.length > 5 ? ` 외 ${orgSkipped.length - 5}명` : '');
+        toast.warning(
+          `소속 변경 ${orgSkipped.length}명은 반영하지 않았습니다: ${shown}. 기존 직원의 소속 이동은 사용자 개별 수정에서 진행해 주세요(진행 중 목표·평가 이전 확인 필요). 나머지 항목은 반영됐습니다.`,
+          { duration: 15000 },
+        );
+      }
       if (hireColMissing) toast.warning('양식에 "입사일" 열이 없어 입사일은 반영되지 않았습니다. 최신 양식을 다시 받아 입력해 주세요.');
     } catch {
       toast.error('파일을 읽는 중 오류가 발생했습니다.');
