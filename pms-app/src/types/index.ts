@@ -144,6 +144,10 @@ export interface Goal {
     isConfidential?: boolean;
     collaboratorIds?: string[];
     relatedOrgIds?: string[];
+    weight?: number | null;
+    kpis?: unknown[];
+    /** 수정요청 직전의 승인 기록 (leadApprovedBy 등) — 반려·회수 시 복원 */
+    approval?: Record<string, unknown>;
   };
 
   // 공통

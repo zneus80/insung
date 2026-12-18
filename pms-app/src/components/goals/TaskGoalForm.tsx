@@ -18,6 +18,7 @@ import {
 import { X, Plus, Sparkles, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Goal, User } from '@/types';
+import { clearedApprovalFields, snapshotApprovalFields } from '@/lib/goal-approval-reset';
 
 interface TaskGoalFormProps {
   open: boolean;
@@ -335,8 +336,10 @@ export default function TaskGoalForm({
             transferredAt: new Date(),
           } : {}),
           status: submitStatus,
+          // 재상신은 결재를 처음부터 다시 — 반려 전 승인 기록 초기화 (자동 승인 필드는 뒤에서 덮어씀)
+          ...clearedApprovalFields(),
           ...(!isDraft ? autoApproval.fields : {}),
-        });
+        } as unknown as Partial<Goal>);
         if (isOwnerChanged || autoApproval.stageRole || fieldChanges) {
           await addGoalHistory({
             goalId: editGoal.id,
@@ -370,6 +373,10 @@ export default function TaskGoalForm({
           isConfidential: !!editGoal.isConfidential,
           weight: editGoal.weight ?? null,
           kpis: editGoal.kpis ?? [],
+          // 공동수행자·관련조직·기존 승인 기록도 반려·회수 시 원복되도록 보관
+          collaboratorIds: editGoal.collaboratorIds ?? [],
+          relatedOrgIds: editGoal.relatedOrgIds ?? [],
+          approval: snapshotApprovalFields(editGoal),
         };
 
         // 콘텐츠 필드만 즉시 반영. collaboratorIds/relatedOrgIds 는 isOwnerChanged 일 때 pending 으로 분기.

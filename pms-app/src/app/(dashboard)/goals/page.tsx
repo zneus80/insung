@@ -25,6 +25,7 @@ import GoalStatusBadge from '@/components/goals/GoalStatusBadge';
 import TaskGoalForm from '@/components/goals/TaskGoalForm';
 import type { Goal, User, Organization } from '@/types';
 import { format } from 'date-fns';
+import { clearedApprovalFields } from '@/lib/goal-approval-reset';
 import { ko } from 'date-fns/locale';
 
 // 특정 orgId의 모든 하위 조직 ID 반환 (자신 포함)
@@ -322,7 +323,8 @@ function MyGoalsView() {
   async function handleResubmit(goal: Goal) {
     if (!confirm('승인 요청을 다시 제출하시겠습니까?')) return;
     try {
-      await updateGoal(goal.id, { status: 'PENDING_APPROVAL' });
+      // 재상신은 결재를 처음부터 다시 — 반려 전 승인 기록 초기화
+      await updateGoal(goal.id, { status: 'PENDING_APPROVAL', ...clearedApprovalFields() } as unknown as Partial<Goal>);
       if (userProfile) {
         await addGoalHistory({ goalId: goal.id, changedBy: userProfile.id, changeType: 'STATUS_CHANGED', previousStatus: 'REJECTED', newStatus: 'PENDING_APPROVAL', comment: '재상신' });
         try {

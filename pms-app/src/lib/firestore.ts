@@ -2872,6 +2872,8 @@ export async function syncWeeklyGoalProgress(params: {
       g.userId === actorId ||
       (Array.isArray(g.collaboratorIds) && g.collaboratorIds.includes(actorId));
     if (!allowed) continue;
+    // 승인됨·진행 중 목표만 연동 — 완료·포기·결재 대기 목표의 진행률을 지난 주차 재저장으로 덮어쓰지 않는다.
+    if (g.status !== 'APPROVED' && g.status !== 'IN_PROGRESS') continue;
 
     // 목표 갱신 — 진행률 변동 시 progress, 그리고 진행률 변동 또는 진행사항(코멘트) 입력 시
     //   APPROVED → IN_PROGRESS 전환(골카드에서 진행사항 입력 시 전환되는 것과 동일 동작).

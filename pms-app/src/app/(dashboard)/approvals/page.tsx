@@ -151,7 +151,7 @@ function ApprovalsContent() {
     const chain = getOrgChain(g.organizationId, allOrgs);
     // 실질적인 HQ 중간 승인 단계는 HEADQUARTERS와 DIVISION이 모두 있을 때만 존재
     // HQ만 있고 DIVISION이 없으면 (e.g. COMPANY→HQ→TEAM) HQ head가 최종 승인자
-    return chain.some(o => o.type === 'HEADQUARTERS') && chain.some(o => o.type === 'DIVISION');
+    return chain.some(o => o.type === 'HEADQUARTERS' && !!o.leaderId) && chain.some(o => o.type === 'DIVISION');
   }
 
   // 목표의 팀에 명시적 팀장이 없는 경우(leaderId 미지정) — 본부장/임원이 1차 대행

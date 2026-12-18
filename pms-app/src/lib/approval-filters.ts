@@ -73,7 +73,8 @@ export function getOrgChain(orgId: string, allOrgs: Organization[]): Organizatio
 export function hasHQInChain(goal: Goal | undefined, allOrgs: Organization[]): boolean {
   if (!goal?.organizationId) return false;
   const chain = getOrgChain(goal.organizationId, allOrgs);
-  return chain.some(o => o.type === 'HEADQUARTERS') && chain.some(o => o.type === 'DIVISION');
+  // 본부장 미지정(leaderId 없음) 본부는 결재 단계로 보지 않는다.
+  return chain.some(o => o.type === 'HEADQUARTERS' && !!o.leaderId) && chain.some(o => o.type === 'DIVISION');
 }
 
 /** 목표의 팀에 명시적 팀장이 없는 경우 (leaderId 미지정) — 본부장/임원이 1차 대행 */
@@ -121,7 +122,8 @@ export function buildApprovalChain(
     stages.push({ role: 'TEAM_LEAD', orgId: teamOrg.id, orgName: teamOrg.name, userId: teamOrg.leaderId ?? undefined });
   }
   // ② 본부장 단계 — HQ + DIV 모두 있고, 오너가 본부장 본인(HQ 직속)이 아닐 때
-  if (hqOrg && divOrg && !ownerIsHQDirect) {
+  //   본부장 미지정(leaderId 없음) 본부는 단계 생략 — 승인할 사람이 없어 결재가 멈추는 것 방지.
+  if (hqOrg && divOrg && hqOrg.leaderId && !ownerIsHQDirect) {
     stages.push({ role: 'HQ_HEAD', orgId: hqOrg.id, orgName: hqOrg.name, userId: hqOrg.leaderId ?? undefined });
   }
   // ③ 임원 단계 — DIV 가 최종, 없으면 HQ 가 최종 (본부장 본인 목표 제외)

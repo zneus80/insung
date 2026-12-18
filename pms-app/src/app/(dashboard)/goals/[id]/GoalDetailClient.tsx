@@ -40,6 +40,7 @@ import { toast } from 'sonner';
 import type { Goal, GoalHistory, GoalFieldChanges, ProgressUpdate, User, Organization } from '@/types';
 import { fromTimestamp } from '@/lib/firestore';
 import { Timestamp } from 'firebase/firestore';
+import { clearedApprovalFields, clearedCompletionFields, clearedAbandonFields, modifyRestoreFields } from '@/lib/goal-approval-reset';
 import { cn, shiftEnterSubmit } from '@/lib/utils';
 
 // ── 변경 항목 diff 표시 컴포넌트 ──
@@ -206,7 +207,8 @@ export default function GoalDetailPage() {
     if (blockIfLocked()) return;
     setActionLoading(true);
     try {
-      await updateGoal(id, { status: 'PENDING_APPROVAL' });
+      // 재상신은 결재를 처음부터 다시 — 이전 사이클(반려 전)의 승인 기록이 남으면 단계를 건너뛴다.
+      await updateGoal(id, { status: 'PENDING_APPROVAL', ...clearedApprovalFields() } as unknown as Partial<Goal>);
       await addGoalHistory({
         goalId: id, changedBy: userProfile.id,
         changeType: 'STATUS_CHANGED',
@@ -385,6 +387,7 @@ export default function GoalDetailPage() {
       await rawUpdate(fsDoc(db, COLLECTIONS.GOALS, id), {
         status: revertStatus,
         ...restoreContent,
+        ...modifyRestoreFields(snap),
         ...legacyOwnerRestore,
         modifyRequestedBy: deleteField(),
         modifySnapshot: deleteField(),
@@ -395,14 +398,6 @@ export default function GoalDetailPage() {
         reassignFromId: deleteField(),
         reassignFromName: deleteField(),
         reassignFromOrgId: deleteField(),
-        leadApprovedBy: deleteField(),
-        leadApprovedAt: deleteField(),
-        hqApprovedBy: deleteField(),
-        hqApprovedAt: deleteField(),
-        approvedBy: deleteField(),
-        approvedAt: deleteField(),
-        topApprovedBy: deleteField(),
-        topApprovedAt: deleteField(),
         updatedAt: sts(),
       });
       await addGoalHistory({
@@ -908,6 +903,9 @@ export default function GoalDetailPage() {
         newStatus = (goal.progress ?? 0) > 0 ? 'IN_PROGRESS' : 'APPROVED';
       } else if (goal.status === 'COMPLETED') {
         newStatus = 'IN_PROGRESS';
+      } else if (goal.status === 'PENDING_ABANDON') {
+        // 포기 요청 반려 — 이미 승인된 목표이므로 '반려'가 아니라 이전 진행 상태로 복귀
+        newStatus = (goal.progress ?? 0) > 0 ? 'IN_PROGRESS' : 'APPROVED';
       } else {
         newStatus = 'REJECTED';
       }
@@ -947,6 +945,7 @@ export default function GoalDetailPage() {
         await rawUpdate(fsDoc(db, COLLECTIONS.GOALS, id), {
           status: newStatus,
           ...restoreContent,
+          ...modifyRestoreFields(snap),
           ...legacyOwnerRestore,
           modifyRequestedBy: deleteField(),
           modifySnapshot: deleteField(),
@@ -957,21 +956,16 @@ export default function GoalDetailPage() {
           reassignFromId: deleteField(),
           reassignFromName: deleteField(),
           reassignFromOrgId: deleteField(),
-          leadApprovedBy: deleteField(),
-          leadApprovedAt: deleteField(),
-          hqApprovedBy: deleteField(),
-          hqApprovedAt: deleteField(),
-          approvedBy: deleteField(),
-          approvedAt: deleteField(),
-          topApprovedBy: deleteField(),
-          topApprovedAt: deleteField(),
           updatedAt: sts(),
         });
       } else {
         await updateGoal(id, {
           status: newStatus,
-          ...(newStatus === 'REJECTED' ? { rejectedReason: rejectComment } : {}),
-        });
+          ...(newStatus === 'REJECTED' ? { rejectedReason: rejectComment, ...clearedApprovalFields() } : {}),
+          // 완료·포기 요청 반려 — 해당 결재 기록을 비워 재요청이 처음부터 올라가게 한다.
+          ...(goal.status === 'COMPLETED' ? clearedCompletionFields() : {}),
+          ...(goal.status === 'PENDING_ABANDON' ? clearedAbandonFields() : {}),
+        } as unknown as Partial<Goal>);
       }
       await addGoalHistory({
         goalId: id, changedBy: userProfile.id,
@@ -979,7 +973,7 @@ export default function GoalDetailPage() {
         previousStatus: goal.status, newStatus,
         comment: isModifyReject
           ? (goal.reassignFromId ? `수행자 변경 반려 (${goal.reassignFromName ?? '기존 수행자'}에게 원복)` : '수정 요청 반려')
-          : '반려',
+          : goal.status === 'PENDING_ABANDON' ? '포기 요청 반려' : '반려',
         submitComment: rejectComment,
       });
 
@@ -997,7 +991,7 @@ export default function GoalDetailPage() {
 
       setRejectComment('');
       setShowRejectInput(false);
-      toast.success(goal.status === 'COMPLETED' ? '완료 요청을 반려했습니다.' : '반려 처리했습니다.');
+      toast.success(goal.status === 'COMPLETED' ? '완료 요청을 반려했습니다.' : goal.status === 'PENDING_ABANDON' ? '포기 요청을 반려했습니다.' : '반려 처리했습니다.');
       await load();
     } finally { setActionLoading(false); }
   }
@@ -1075,7 +1069,8 @@ export default function GoalDetailPage() {
   );
 
   // 실질적 HQ 중간 승인 단계: HQ와 DIVISION 모두 존재할 때만
-  const hasHQInChain = !!hqOrg && !!divOrg;
+  // 본부장 미지정(leaderId 없음) 본부는 결재 단계로 보지 않는다 — 팀장 다음 바로 부문 임원.
+  const hasHQInChain = !!hqOrg && !!divOrg && !!hqOrg.leaderId;
   // 상위임원 단계 존재 — 임원 승인이 최종이 아니라 중간이 됨
   const hasTopExec = !!topOrg;
 
@@ -1160,13 +1155,15 @@ export default function GoalDetailPage() {
 
   const canApprove = !goalLocked && (canLeadApprove || canHQApprove || canExecApprove || canTopApprove);
 
-  const canReject = !goalLocked && ((iAmTeamLead && ['PENDING_APPROVAL', 'COMPLETED'].includes(goal.status) && ownerIsMemberLike) ||
+  const canReject = !goalLocked && ((iAmTeamLead && ['PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status) && ownerIsMemberLike) ||
     (iAmHQHead && (
       ['LEAD_APPROVED', 'COMPLETED'].includes(goal.status) ||
       // 팀장 신규 목표(PENDING_APPROVAL) 도 본부장이 반려 가능
-      (goal.status === 'PENDING_APPROVAL' && ownerRole === 'TEAM_LEAD')
+      (goal.status === 'PENDING_APPROVAL' && ownerRole === 'TEAM_LEAD') ||
+      // 팀장 부재 — 본부장이 포기 1차 대행이므로 반려도 가능
+      (teamHasNoLead && ownerIsMemberLike && goal.status === 'PENDING_ABANDON')
     )) ||
-    (iAmExec && ['LEAD_APPROVED', 'PENDING_APPROVAL', 'COMPLETED'].includes(goal.status)) ||
+    (iAmExec && ['LEAD_APPROVED', 'PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status)) ||
     (iAmTopExec && ['LEAD_APPROVED', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status)));
 
   function getApproveLabel() {
