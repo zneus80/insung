@@ -1,13 +1,16 @@
 'use client';
 
-import { toCarriedItem, mergeCarriedItems, sameItemList } from '@/lib/weekly-carry';
+import { toCarriedItem } from '@/lib/weekly-carry';
+import { applyWeeklyOps, EMPTY_WEEKLY_BODY, type WeeklyOp, type WeeklyBody, type WeeklySection } from '@/lib/weekly-ops';
 import { useEffect, useState, useRef, useCallback, Fragment } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import {
   getTeamWeeklyTask,
   getWeeklyTasksByMembersAndYear,
-  upsertTeamWeeklyTask,
+  applyTeamWeeklyOps,
+  carryTeamWeeklyIfMissing,
+  syncNextWeekCarried,
   subscribeTeamWeeklyTask,
   addLeadComment,
   updateLeadComment,
@@ -691,8 +694,24 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const carriedRef = useRef(false);
-  const gpRef = useRef(goalProgress);
-  useEffect(() => { gpRef.current = goalProgress; }, [goalProgress]);
+  // 동시 편집 안전 저장 — 화면 전체가 아니라 '변경분(ops)'만 모아 보낸다.
+  //  pendingOpsRef: 아직 보내지 않은 변경 / inFlightOpsRef: 저장 중인 변경 / serverBodyRef: 서버가 마지막으로 알려준 본문
+  //  다른 사람의 저장이 구독으로 도착해도, 내 미반영 변경을 그 위에 덧입혀 화면에서 사라지지 않게 한다.
+  const pendingOpsRef = useRef<WeeklyOp[]>([]);
+  const inFlightOpsRef = useRef<{ key: string; op: WeeklyOp }[]>([]);
+  const scopeKey = `${orgId}_${year}_${week}`;   // 지금 보고 있는 문서
+  const scopeRef = useRef(scopeKey);
+  const serverBodyRef = useRef<WeeklyBody>(EMPTY_WEEKLY_BODY);
+  const syncGoalsRef = useRef(false);
+  const flushRef = useRef<(() => void) | null>(null);
+  const showBody = useCallback((server: WeeklyBody) => {
+    // 저장 중인 변경 중 '지금 보는 주차'의 것만 덧입힌다(주차를 옮긴 뒤 이전 주차 변경이 섞이지 않게)
+    const mine = inFlightOpsRef.current.filter(x => x.key === scopeRef.current).map(x => x.op);
+    const v = applyWeeklyOps(server, [...mine, ...pendingOpsRef.current]);
+    setHasDoneItems(v.hasDoneItems);
+    setWillDoItems(v.willDoItems);
+    setGoalProgress(v.goalProgress);
+  }, []);
 
   const { isYearLocked, activeYear, loading: yearLoading } = useActiveYear();
   const yearLocked = isYearLocked(year);   // 확정 연도 — 코멘트 포함 모든 쓰기 차단
@@ -774,18 +793,21 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   useEffect(() => {
     if (!orgId) return;
     setLoading(true);
+    scopeRef.current = `${orgId}_${year}_${week}`;
     carriedRef.current = false;
     setEditingKey(null);
     setCommentDraft('');
     const unsub = subscribeTeamWeeklyTask(orgId, year, week, async (wt) => {
       if (wt) {
-        setHasDoneItems(wt.hasDoneItems ?? []);
-        setWillDoItems(wt.willDoItems ?? []);
-        setGoalProgress(wt.goalProgress ?? {});
+        serverBodyRef.current = {
+          hasDoneItems: wt.hasDoneItems ?? [], willDoItems: wt.willDoItems ?? [], goalProgress: wt.goalProgress ?? {},
+        };
+        showBody(serverBodyRef.current);
         setLeadComments(wt.leadComments ?? []);
         setLoading(false);
       } else {
-        setHasDoneItems([]); setWillDoItems([]); setGoalProgress({}); setLeadComments([]);
+        serverBodyRef.current = EMPTY_WEEKLY_BODY;
+        showBody(serverBodyRef.current); setLeadComments([]);
         setLoading(false);
         // 문서 없음 — 편집 가능 시 1회 자동 이월(지난 주 계획 → 이번 주 실적)
         // 활성 연도 로딩 전에는 이월하지 않음(활성 전 연도 판정이 확정된 뒤 목표 연결 해제 여부 결정)
@@ -797,38 +819,60 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
             const carried: SimpleTaskItem[] = (prevWt?.willDoItems ?? [])
               .map(i => toCarriedItem(i, x => (preActive ? asGeneral(x) : x))); // 활성 전 연도로 이월 시 목표 연결 해제
             if (carried.length > 0) {
-              await upsertTeamWeeklyTask(orgId, year, week, start, end, carried, [], {});
-              toast.success(`지난 주 계획 ${carried.length}개를 이번 주 실적으로 불러왔습니다.`);
+              // 문서가 '아직 없을 때만' 생성 — 다른 사람이 먼저 만들었으면 덮어쓰지 않는다.
+              const created = await carryTeamWeeklyIfMissing(orgId, year, week, start, end, carried);
+              if (created) toast.success(`지난 주 계획 ${carried.length}개를 이번 주 실적으로 불러왔습니다.`);
             }
           } catch (e) { console.error('[이월] 실패:', e); }
         }
       }
     });
-    return () => unsub();
+    return () => {
+      unsub();
+      // 주차 이동·화면 이탈 — 아직 보내지 않은 변경은 즉시 저장(대기 중 타이머를 당겨 실행)
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; flushRef.current?.(); }
+      flushRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId, year, week, editable, yearLoading, preActive]);
 
-  const saveBody = useCallback((hd: SimpleTaskItem[], wd: SimpleTaskItem[], gp?: Record<string, number>, syncGoals = false) => {
+  /**
+   * 변경분 저장 예약(0.6초 모아 보내기). syncGoals=true 면 저장 후 핵심목표 연동까지 실행.
+   * 저장은 서버의 최신 문서에 변경분만 반영하므로, 그사이 다른 사람이 넣은 항목·진행률이 지워지지 않는다.
+   */
+  const queueOps = useCallback((ops: WeeklyOp[], syncGoals = false) => {
+    pendingOpsRef.current = [...pendingOpsRef.current, ...ops];
+    if (syncGoals) syncGoalsRef.current = true;
     if (timerRef.current) clearTimeout(timerRef.current);
     setSaveStatus('saving');
-    timerRef.current = setTimeout(async () => {
+    const flush = async () => {
+      timerRef.current = null;
+      const batch = pendingOpsRef.current;
+      pendingOpsRef.current = [];
+      const doSync = syncGoalsRef.current;
+      syncGoalsRef.current = false;
+      const key = `${orgId}_${year}_${week}`;
+      inFlightOpsRef.current = [...inFlightOpsRef.current, ...batch.map(op => ({ key, op }))];
+      const done = () => { inFlightOpsRef.current = inFlightOpsRef.current.filter(x => !batch.includes(x.op)); };
       try {
-        // 연도 활성 전 주차 — 일반업무만 저장(목표 연결 해제)·목표연동 안 함
-        if (preActive) { hd = hd.map(asGeneral); wd = wd.map(asGeneral); }
-        const gpEff = preActive ? {} : (gp ?? gpRef.current);
-        await upsertTeamWeeklyTask(orgId, year, week, start, end, hd, wd, gpEff);
+        // 연도 활성 전 주차 — 일반업무만 저장(목표 연결 해제)·진행률 비움·목표연동 안 함
+        const body = await applyTeamWeeklyOps(orgId, year, week, start, end, batch,
+          preActive ? { mapAll: asGeneral, clearProgress: true } : undefined);
+        done();
+        const hd = body.hasDoneItems;
+        const gpEff = body.goalProgress;
         // 핵심목표 연동 — '저장·목표연동' 버튼으로 수동 실행 시에만.
         // 진행률을 바꾼 목표 + 이번 주 진행사항(Has Done)이 있는 목표를 모두 연동(진행사항만 입력해도 골카드에 반영).
-        if (syncGoals && !preActive) {
+        if (doSync && !preActive) {
           const goalComments: Record<string, string> = {};
           const noteGoalIds = new Set(hd.filter(i => i.goalId).map(i => i.goalId as string));
           for (const gid of new Set<string>([...Object.keys(gpEff ?? {}), ...noteGoalIds])) {
             const titles = hd.filter(i => i.goalId === gid).map(i => (i.title || i.content).trim()).filter(Boolean);
             // 각 진행사항('+진행사항 추가')을 한 줄씩 내려서 연동 — 골카드 진행기록은 whitespace-pre-wrap로 줄바꿈 보존.
             // 진행사항이 여러 개일 때만 글머리(▷)로 구분. 1개면 글머리 없이 그대로.
-            const body = titles.length > 1 ? titles.map(t => `▷ ${t}`).join('\n') : (titles[0] ?? '');
+            const bodyText = titles.length > 1 ? titles.map(t => `▷ ${t}`).join('\n') : (titles[0] ?? '');
             goalComments[gid] = titles.length
-              ? `[${year}년 ${week}주차]\n${body}`
+              ? `[${year}년 ${week}주차]\n${bodyText}`
               : `${year}년 ${week}주차 주간보고`;
           }
           if (Object.keys(goalComments).length > 0) {
@@ -836,26 +880,27 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
             catch (e) { console.error('[핵심목표 연동] 실패:', e); }
           }
         }
-        // 차주 hasDone 이월 동기화
+        // 차주 hasDone 이월 동기화 — 다음 주에서 손댄 이월 항목(실적 입력·별표)은 보존하고,
+        // 손대지 않은 항목만 이번 주 계획 변경을 따라간다. (차주 문서도 읽기·쓰기를 한 묶음으로)
         try {
           const nxt = nextWeek(year, week);
-          const nextWt = await getTeamWeeklyTask(orgId, nxt.year, nxt.week);
-          if (nextWt) {
-            // 다음 주에서 손댄 이월 항목(실적 입력·별표)은 보존하고, 손대지 않은 항목만 이번 주 계획 변경을 따라간다.
-            const prevHD = nextWt.hasDoneItems ?? [];
-            const merged = mergeCarriedItems(wd, prevHD,
-              x => (nxt.year > activeYear ? asGeneral(x) : x)); // 다음 주가 활성 전 연도면 목표 연결 해제
-            if (!sameItemList(prevHD, merged)) {
-              const { start: nStart, end: nEnd } = getWeekRange(nxt.year, nxt.week);
-              await upsertTeamWeeklyTask(orgId, nxt.year, nxt.week, nStart, nEnd, merged, nextWt.willDoItems ?? [], nextWt.goalProgress ?? {});
-            }
-          }
+          await syncNextWeekCarried(orgId, nxt.year, nxt.week, body.willDoItems,
+            x => (nxt.year > activeYear ? asGeneral(x) : x)); // 다음 주가 활성 전 연도면 목표 연결 해제
         } catch (e) { console.error('[차주 동기화] 실패:', e); }
         // (알림 정책 v2) 주간보고 저장 시 임원 알림 제거 — 임원은 '위클리 리포트 생성' 알림으로 일원화.
         setSaveStatus('saved');
         setTimeout(() => setSaveStatus('idle'), 2000);
-      } catch { setSaveStatus('idle'); }
-    }, 600);
+      } catch (e) {
+        done();
+        console.error('[주간보고 저장] 실패:', e);
+        // 저장되지 않은 변경은 화면에서 되돌린다(저장된 것처럼 보이지 않게)
+        if (scopeRef.current === key) showBody(serverBodyRef.current);
+        toast.error('저장에 실패했습니다. 방금 입력한 내용을 다시 입력해 주세요.');
+        setSaveStatus('idle');
+      }
+    };
+    flushRef.current = flush;
+    timerRef.current = setTimeout(flush, 600);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId, year, week, currentUser.id, preActive, activeYear]);
 
@@ -875,16 +920,19 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
     const isHd = editingKey.startsWith('hd-');
     const idPart = editingKey.slice(3);
     const list = isHd ? hasDoneItems : willDoItems;
-    const newItems = idPart === 'new'
-      ? [...list, { ...editDraft, id: crypto.randomUUID(), authorId: currentUser.id, authorName: currentUser.name }]
-      : list.map(i => i.id === idPart ? { ...editDraft, id: i.id } : i); // 수정 시 원 작성자 보존(editDraft 에 author 포함)
-    if (isHd) { setHasDoneItems(newItems); saveBody(newItems, willDoItems); }
-    else { setWillDoItems(newItems); saveBody(hasDoneItems, newItems); }
+    const section: WeeklySection = isHd ? 'hd' : 'wd';
+    const item: SimpleTaskItem = idPart === 'new'
+      ? { ...editDraft, id: crypto.randomUUID(), authorId: currentUser.id, authorName: currentUser.name }
+      : { ...editDraft, id: idPart }; // 수정 시 원 작성자 보존(editDraft 에 author 포함)
+    const newItems = idPart === 'new' ? [...list, item] : list.map(i => i.id === idPart ? item : i);
+    if (isHd) setHasDoneItems(newItems); else setWillDoItems(newItems);
+    queueOps([{ kind: 'upsertItem', section, item }]);
     setEditingKey(null);
   }
   function deleteItem(section: 'hd' | 'wd', id: string) {
-    if (section === 'hd') { const n = hasDoneItems.filter(i => i.id !== id); setHasDoneItems(n); saveBody(n, willDoItems); }
-    else { const n = willDoItems.filter(i => i.id !== id); setWillDoItems(n); saveBody(hasDoneItems, n); }
+    if (section === 'hd') setHasDoneItems(hasDoneItems.filter(i => i.id !== id));
+    else setWillDoItems(willDoItems.filter(i => i.id !== id));
+    queueOps([{ kind: 'deleteItem', section, id }]);
   }
   async function toggleImportant(section: 'hd' | 'wd', id: string) {
     if (yearLocked) { toast.error(`${year}년은 확정된 연도입니다.`); return; }
@@ -907,8 +955,9 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
       } catch { /* 집계 실패 시 통과 */ }
     }
     const n = list.map(i => i.id === id ? { ...i, important: !i.important } : i);
-    if (section === 'hd') { setHasDoneItems(n); saveBody(n, willDoItems); }
-    else { setWillDoItems(n); saveBody(hasDoneItems, n); }
+    if (section === 'hd') setHasDoneItems(n); else setWillDoItems(n);
+    // 별표만 변경 — 그사이 다른 사람이 고친 문구는 건드리지 않는다
+    queueOps([{ kind: 'patchItem', section, id, patch: { important: !item.important } }]);
   }
 
   function renderItemRow(section: 'hd' | 'wd', item: SimpleTaskItem, isGreen: boolean) {
@@ -1059,7 +1108,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
                       const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
                       const next = { ...goalProgress, [g.id]: v };
                       setGoalProgress(next);
-                      saveBody(hasDoneItems, willDoItems, next);
+                      queueOps([{ kind: 'setProgress', goalId: g.id, value: v }]);
                     }}
                     className="w-14 rounded border border-gray-200 px-1.5 py-0.5 text-sm text-right" />
                   <span className="text-[11px] text-gray-400">%</span>
@@ -1233,7 +1282,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
           {saveStatus === 'saving' ? '저장 중...' : '✓ 저장됨'}
         </span>
         {editable && !isBodyLocked && (
-          <Button size="sm" onClick={() => saveBody(hasDoneItems, willDoItems, goalProgress, true)} className="gap-1.5 shrink-0">
+          <Button size="sm" onClick={() => queueOps([], true)} className="gap-1.5 shrink-0">
             <Save className="h-4 w-4" /> {preActive ? '저장' : '저장 · 목표연동'}
           </Button>
         )}

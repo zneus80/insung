@@ -19,10 +19,13 @@ import {
   Timestamp,
   arrayUnion,
   onSnapshot,
+  runTransaction,
   QueryConstraint,
   DocumentData,
 } from 'firebase/firestore';
 import { db, auth } from './firebase';
+import { applyWeeklyOps, type WeeklyOp, type WeeklyBody } from './weekly-ops';
+import { mergeCarriedItems, sameItemList } from './weekly-carry';
 import { USE_EVAL_READ_PROXY } from './feature-flags';
 import type { User, Organization, Goal, GoalHistory, ProgressUpdate, OneOnOne, OneOnOneQuestion, OrganizationEvaluation, IndividualEvaluation, IndividualEvalStatus, SelfEvaluation, SelfEvalGoalEntry, EvaluationCycle, Mileage, AnnualGoal, Invitation, OrgGradeHistory, DivisionGradeQuota, EvaluationGrade, YearEndEval, MentoringForm, Announcement, Award, AppNotification, WeeklyTask, WeeklyTaskItem, LeadCommentEntry, SimpleTaskItem, InnovationActivity, WeightChangeRequest, Attendance } from '@/types';
 
@@ -2783,6 +2786,102 @@ export async function upsertTeamWeeklyTask(
 }
 
 /**
+ * 팀 주간 문서에 '변경분'만 반영 — 동시 편집 안전.
+ * 트랜잭션 안에서 서버의 최신 문서를 읽고 ops 만 적용해 쓴다(다른 사람이 방금 저장한 항목·진행률 보존).
+ *  · mapAll: 저장 전 모든 항목에 적용할 변환(연도 활성 전 주차의 목표 연결 해제 등)
+ *  · clearProgress: 진행률을 비워 저장(연도 활성 전 주차)
+ * 반환: 반영 후 본문(목표 연동·차주 이월 동기화에 사용).
+ */
+export async function applyTeamWeeklyOps(
+  orgId: string, year: number, week: number,
+  weekStart: Date, weekEnd: Date,
+  ops: WeeklyOp[],
+  opts?: { mapAll?: (i: SimpleTaskItem) => SimpleTaskItem; clearProgress?: boolean },
+): Promise<WeeklyBody> {
+  const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, teamWeeklyDocId(orgId, year, week));
+  return runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    const cur = snap.exists() ? snap.data() : null;
+    const before: WeeklyBody = {
+      hasDoneItems: (cur?.hasDoneItems ?? []) as SimpleTaskItem[],
+      willDoItems: (cur?.willDoItems ?? []) as SimpleTaskItem[],
+      goalProgress: (cur?.goalProgress ?? {}) as Record<string, number>,
+    };
+    let after = applyWeeklyOps(before, ops);
+    if (opts?.mapAll) {
+      const f = opts.mapAll;
+      const mapList = (l: SimpleTaskItem[]) => {
+        const m = l.map(f);
+        return sameItemList(l, m) ? l : m;
+      };
+      after = { ...after, hasDoneItems: mapList(after.hasDoneItems), willDoItems: mapList(after.willDoItems) };
+    }
+    if (opts?.clearProgress && Object.keys(after.goalProgress).length > 0) after = { ...after, goalProgress: {} };
+    const changed = after.hasDoneItems !== before.hasDoneItems
+      || after.willDoItems !== before.willDoItems
+      || after.goalProgress !== before.goalProgress;
+    if (!changed) return after;   // 바뀐 것이 없으면 쓰지 않음
+    const payload: DocumentData = {
+      userId: '', organizationId: orgId, teamOrgId: orgId, year, weekNumber: week,
+      weekStart: Timestamp.fromDate(weekStart),
+      weekEnd: Timestamp.fromDate(weekEnd),
+      hasDoneItems: after.hasDoneItems, willDoItems: after.willDoItems,
+      goalProgress: after.goalProgress,
+      updatedAt: serverTimestamp(),
+    };
+    // goalProgress 는 맵이라 merge 저장 시 지워진 키가 남는다 → 기존 문서는 update(필드 통째 교체), 없으면 생성.
+    if (snap.exists()) tx.update(ref, payload);
+    else tx.set(ref, payload);
+    return after;
+  });
+}
+
+/**
+ * 새 주차 문서가 '없을 때만' 지난 주 계획을 이월해 생성. 이미 누가 만들었으면 아무 것도 하지 않는다.
+ * (기존: 두 사람이 동시에 열면 각자 이월분을 덮어써 그사이 입력이 사라질 수 있었음)
+ * 반환: 이번 호출이 문서를 만들었으면 true.
+ */
+export async function carryTeamWeeklyIfMissing(
+  orgId: string, year: number, week: number,
+  weekStart: Date, weekEnd: Date,
+  carried: SimpleTaskItem[],
+): Promise<boolean> {
+  const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, teamWeeklyDocId(orgId, year, week));
+  return runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (snap.exists()) return false;
+    tx.set(ref, {
+      userId: '', organizationId: orgId, teamOrgId: orgId, year, weekNumber: week,
+      weekStart: Timestamp.fromDate(weekStart),
+      weekEnd: Timestamp.fromDate(weekEnd),
+      hasDoneItems: carried, willDoItems: [], goalProgress: {},
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  });
+}
+
+/**
+ * 차주 문서의 이월 실적을 이번 주 계획(willDo)에 맞춰 동기화 — 트랜잭션.
+ * 차주 문서가 없으면 아무 것도 하지 않고, 실적(hasDoneItems)만 갱신한다(차주의 계획·진행률은 건드리지 않음).
+ */
+export async function syncNextWeekCarried(
+  orgId: string, year: number, week: number,
+  willDoItems: SimpleTaskItem[],
+  transform: (i: SimpleTaskItem) => SimpleTaskItem,
+): Promise<void> {
+  const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, teamWeeklyDocId(orgId, year, week));
+  await runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const prevHD = (snap.data().hasDoneItems ?? []) as SimpleTaskItem[];
+    const merged = mergeCarriedItems(willDoItems, prevHD, transform);
+    if (sameItemList(prevHD, merged)) return;
+    tx.update(ref, { hasDoneItems: merged, updatedAt: serverTimestamp() });
+  });
+}
+
+/**
  * 주간업무 단일 일반업무 항목의 '중요(별표)' 표시만 토글 — 자기평가 '업무 찾기' 팝업용.
  * 해당 주차 문서의 hasDoneItems 중 itemId 항목의 important 만 바꿔 쓴다(동시편집 보존 위해 read-modify-write + merge).
  * target: 팀 문서(kind:'team', orgId) 또는 레거시 개인 문서(kind:'legacy', userId).
@@ -2794,14 +2893,17 @@ export async function setWeeklyItemImportant(
 ): Promise<boolean> {
   const ownerId = target.kind === 'team' ? target.orgId : target.userId;
   const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, weeklyTaskDocId(ownerId, year, week));
-  const snap = await getDoc(ref);
-  if (!snap.exists()) return false;
-  const hd: SimpleTaskItem[] = (snap.data().hasDoneItems ?? []) as SimpleTaskItem[];
-  let found = false;
-  const next = hd.map(i => (i.id === itemId ? (found = true, { ...i, important }) : i));
-  if (!found) return false;
-  await setDoc(ref, { hasDoneItems: next, updatedAt: serverTimestamp() }, { merge: true });
-  return true;
+  // 읽기·쓰기를 한 트랜잭션으로 — 그사이 다른 사람이 저장한 항목을 덮어쓰지 않는다.
+  return runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return false;
+    const hd: SimpleTaskItem[] = (snap.data().hasDoneItems ?? []) as SimpleTaskItem[];
+    let found = false;
+    const next = hd.map(i => (i.id === itemId ? (found = true, { ...i, important }) : i));
+    if (!found) return false;
+    tx.update(ref, { hasDoneItems: next, updatedAt: serverTimestamp() });
+    return true;
+  });
 }
 
 export async function upsertWeeklyTask(
@@ -2939,12 +3041,13 @@ export async function updateLeadComment(
 ): Promise<void> {
   const docId = weeklyTaskDocId(ownerId, year, week);
   const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, docId);
-  const snap = await getDoc(ref);
-  if (!snap.exists()) return;
-  const data = snap.data();
-  const list = (data.leadComments ?? []) as any[];
-  const updated = list.map(c => c.id === commentId ? { ...c, text: newText, editedAt: Timestamp.now() } : c);
-  await updateDoc(ref, { leadComments: updated, updatedAt: serverTimestamp() });
+  await runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const list = (snap.data().leadComments ?? []) as any[];
+    const updated = list.map(c => c.id === commentId ? { ...c, text: newText, editedAt: Timestamp.now() } : c);
+    tx.update(ref, { leadComments: updated, updatedAt: serverTimestamp() });
+  });
 }
 
 // v0.76 A2: 팀 코멘트 삭제
@@ -2954,12 +3057,13 @@ export async function deleteLeadComment(
 ): Promise<void> {
   const docId = weeklyTaskDocId(ownerId, year, week);
   const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, docId);
-  const snap = await getDoc(ref);
-  if (!snap.exists()) return;
-  const data = snap.data();
-  const list = (data.leadComments ?? []) as any[];
-  const next = list.filter(c => c.id !== commentId);
-  await updateDoc(ref, { leadComments: next, updatedAt: serverTimestamp() });
+  await runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const list = (snap.data().leadComments ?? []) as any[];
+    const next = list.filter(c => c.id !== commentId);
+    tx.update(ref, { leadComments: next, updatedAt: serverTimestamp() });
+  });
 }
 
 /** 여러 팀(조직)의 특정 주차 팀 문서 — 읽기전용 팀/조직 현황 뷰용. */

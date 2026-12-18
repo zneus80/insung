@@ -71,46 +71,50 @@ export async function POST(req: NextRequest) {
 
     const field = section === 'wd' ? 'willDoItems' : 'hasDoneItems';
     const ref = db.collection('weeklyTasks').doc(docId(targetOrgId, year, week));
-    const snap = await ref.get();
-    const cur = snap.exists ? (snap.data() as any) : null;
-    const arr: any[] = Array.isArray(cur?.[field]) ? [...cur[field]] : [];
 
-    if (op === 'delete') {
-      const itemId: string = body.itemId;
-      if (!itemId) return NextResponse.json({ error: 'itemId 필요' }, { status: 400 });
-      const target = arr.find(x => x.id === itemId);
-      if (target && target.authorId !== uid) {
-        return NextResponse.json({ error: '본인이 작성한 항목만 삭제할 수 있습니다.' }, { status: 403 });
-      }
-      const next = arr.filter(x => x.id !== itemId);
-      await writeBack(ref, snap.exists, field, next, { targetOrgId, year, week, body });
-      return NextResponse.json({ ok: true });
-    }
-
-    // upsert
+    const itemId: string = body.itemId;
     const item = body.item ?? {};
-    if (!item.id) return NextResponse.json({ error: 'item.id 필요' }, { status: 400 });
-    const userSnap = await db.collection('users').doc(uid).get();
-    const authorName: string = userSnap.data()?.name ?? '';
-    const idx = arr.findIndex(x => x.id === item.id);
-    const cleaned = {
-      id: item.id,
-      title: typeof item.title === 'string' ? item.title : '',
-      content: typeof item.content === 'string' ? item.content : '',
-      goalId,                 // 항상 해당 공동목표에 연결
-      authorId: uid,
-      authorName,
-      // 공동업무 TF 항목은 일반업무 별표 대상이 아님 — important 무시
-    };
-    if (idx >= 0) {
-      if (arr[idx].authorId !== uid) {
-        return NextResponse.json({ error: '본인이 작성한 항목만 수정할 수 있습니다.' }, { status: 403 });
-      }
-      arr[idx] = { ...arr[idx], ...cleaned };
-    } else {
-      arr.push(cleaned);
+    if (op === 'delete' && !itemId) return NextResponse.json({ error: 'itemId 필요' }, { status: 400 });
+    if (op === 'upsert' && !item.id) return NextResponse.json({ error: 'item.id 필요' }, { status: 400 });
+    let authorName = '';
+    if (op === 'upsert') {
+      const userSnap = await db.collection('users').doc(uid).get();
+      authorName = userSnap.data()?.name ?? '';
     }
-    await writeBack(ref, snap.exists, field, arr, { targetOrgId, year, week, body });
+
+    // 읽기·쓰기를 한 트랜잭션으로 — 소유 팀원이 같은 순간에 저장한 항목을 덮어쓰지 않는다.
+    const denied = await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      const cur = snap.exists ? (snap.data() as any) : null;
+      const arr: any[] = Array.isArray(cur?.[field]) ? [...cur[field]] : [];
+
+      if (op === 'delete') {
+        const target = arr.find(x => x.id === itemId);
+        if (target && target.authorId !== uid) return '본인이 작성한 항목만 삭제할 수 있습니다.';
+        writeBack(tx, ref, snap.exists, field, arr.filter(x => x.id !== itemId), { targetOrgId, year, week, body });
+        return null;
+      }
+
+      const idx = arr.findIndex(x => x.id === item.id);
+      const cleaned = {
+        id: item.id,
+        title: typeof item.title === 'string' ? item.title : '',
+        content: typeof item.content === 'string' ? item.content : '',
+        goalId,                 // 항상 해당 공동목표에 연결
+        authorId: uid,
+        authorName,
+        // 공동업무 TF 항목은 일반업무 별표 대상이 아님 — important 무시
+      };
+      if (idx >= 0) {
+        if (arr[idx].authorId !== uid) return '본인이 작성한 항목만 수정할 수 있습니다.';
+        arr[idx] = { ...arr[idx], ...cleaned };
+      } else {
+        arr.push(cleaned);
+      }
+      writeBack(tx, ref, snap.exists, field, arr, { targetOrgId, year, week, body });
+      return null;
+    });
+    if (denied) return NextResponse.json({ error: denied }, { status: 403 });
     return NextResponse.json({ ok: true });
   } catch (e: any) {
     console.error('[weekly/collab-item] 실패:', e?.message, e?.stack);
@@ -118,7 +122,8 @@ export async function POST(req: NextRequest) {
   }
 }
 
-async function writeBack(
+function writeBack(
+  tx: FirebaseFirestore.Transaction,
   ref: FirebaseFirestore.DocumentReference,
   exists: boolean,
   field: string,
@@ -139,5 +144,5 @@ async function writeBack(
     if (ctx.body.weekEnd) payload.weekEnd = Timestamp.fromDate(new Date(ctx.body.weekEnd));
     payload.userId = '';
   }
-  await ref.set(payload, { merge: true });
+  tx.set(ref, payload, { merge: true });
 }
