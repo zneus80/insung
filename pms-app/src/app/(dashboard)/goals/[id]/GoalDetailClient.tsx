@@ -474,7 +474,8 @@ export default function GoalDetailPage() {
     if (!confirm('이 목표를 휴지통으로 이동하시겠습니까?')) return;
     setActionLoading(true);
     try {
-      await updateGoal(id, { status: 'ABANDONED' });
+      // 반려 전 승인 기록이 남아 있으면 '포기 확정'(ABANDONED + approvedBy)으로 오인되므로 함께 비운다.
+      await updateGoal(id, { status: 'ABANDONED', ...clearedApprovalFields() } as unknown as Partial<Goal>);
       toast.success('휴지통으로 이동했습니다.');
       router.push('/goals');
     } catch {
@@ -1065,7 +1066,11 @@ export default function GoalDetailPage() {
   const iAmExec = !iAmTeamLead && !iAmHQHead && !iAmTopExec && userProfile.role !== 'CEO' && (
     divOrg?.leaderId === userProfile.id ||
     (!divOrg && hqOrg?.leaderId === userProfile.id) ||
-    userProfile.role === 'EXECUTIVE'
+    // role 기반 인정은 결재선 안에서만 — 임원 단계 조직의 책임자가 미지정이거나(대행),
+    // 본인이 그 조직 소속 임원(부부문장·부공장장)일 때. 다른 부문 임원은 승인·반려 불가.
+    (userProfile.role === 'EXECUTIVE' && (
+      !(divOrg ?? hqOrg)?.leaderId || (divOrg ?? hqOrg)?.id === userProfile.organizationId
+    ))
   );
 
   // 실질적 HQ 중간 승인 단계: HQ와 DIVISION 모두 존재할 때만
@@ -1101,7 +1106,8 @@ export default function GoalDetailPage() {
   const canComment = !goalLocked && (
     canUpdateProgress ||
     (['APPROVED', 'IN_PROGRESS', 'COMPLETED'].includes(goal.status) &&
-      (iAmTeamLead || iAmHQHead || iAmExec || isCollaborator)));
+      // 코멘트는 기존대로 임원 role 이면 가능(승인 권한과 별개) — 승인만 결재선으로 제한
+      (iAmTeamLead || iAmHQHead || iAmExec || isCollaborator || (userProfile.role === 'EXECUTIVE' && !iAmTopExec))));
 
   // 팀장: PENDING_APPROVAL 목표 (팀원 것). 본인 목표는 자기가 승인 불가
   const canLeadApprove = iAmTeamLead && ownerIsMemberLike && !isOwner && (

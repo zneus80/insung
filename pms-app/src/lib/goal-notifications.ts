@@ -101,6 +101,8 @@ export async function notifyNextApprover(
       );
       targetUserId = cand?.id ?? null;
     }
+    // 팀장 미지정 팀 — 1차를 대행하는 본부장에게 알림
+    if (!targetUserId && stage.proxyUserId) targetUserId = stage.proxyUserId;
 
     if (!targetUserId) {
       console.warn(`[알림] no_target (stage=${stage.role}, orgId=${stage.orgId}, goal=${goal.id})`);

@@ -93,6 +93,8 @@ export interface ApprovalStage {
   orgId: string;
   orgName: string;
   userId?: string;  // 해당 단계 책임자 (leaderId)
+  /** 팀장 미지정 팀의 1차 단계를 대행하는 본부장 — 승인대기함·알림 대상 판정용 */
+  proxyUserId?: string;
 }
 
 /**
@@ -119,7 +121,12 @@ export function buildApprovalChain(
 
   // ① 팀장 단계 — 오너가 팀원(=일반)일 때만
   if (teamOrg && !isOwnerTL && !isOwnerExec) {
-    stages.push({ role: 'TEAM_LEAD', orgId: teamOrg.id, orgName: teamOrg.name, userId: teamOrg.leaderId ?? undefined });
+    // 팀장 미지정 팀 — 본부장이 1차를 대행(상세 화면 동작과 동일)하므로 대행자를 함께 기록
+    const hqProxy = (!teamOrg.leaderId && hqOrg && divOrg && hqOrg.leaderId) ? hqOrg.leaderId : undefined;
+    stages.push({
+      role: 'TEAM_LEAD', orgId: teamOrg.id, orgName: teamOrg.name, userId: teamOrg.leaderId ?? undefined,
+      ...(hqProxy ? { proxyUserId: hqProxy } : {}),
+    });
   }
   // ② 본부장 단계 — HQ + DIV 모두 있고, 오너가 본부장 본인(HQ 직속)이 아닐 때
   //   본부장 미지정(leaderId 없음) 본부는 단계 생략 — 승인할 사람이 없어 결재가 멈추는 것 방지.
@@ -198,22 +205,43 @@ export function myStageIdxIn(
   myOrgId: string | undefined,
 ): number {
   for (let i = 0; i < chain.length; i++) {
-    const st = chain[i];
-    // ① 정식 책임자
-    if (st.userId === myUserId) return i;
-    // ② leaderId 미지정 fallback
-    if (!st.userId && myOrgId) {
-      if (st.role === 'TEAM_LEAD' && myRole === 'TEAM_LEAD' && st.orgId === myOrgId) return i;
-      if (st.role === 'HQ_HEAD' && (myRole === 'TEAM_LEAD' || myRole === 'EXECUTIVE') && st.orgId === myOrgId) return i;
-      if (st.role === 'EXEC' && myRole === 'EXECUTIVE') return i;
-    }
-    // ③ 차순위 책임자 — 같은 조직 EXECUTIVE 면 목표 승인 인정
-    //    (정식 leader 가 다른 사람이지만 같은 조직 소속 EXEC = 부공장장·부부문장·부본부장)
-    if (st.userId && st.userId !== myUserId && st.orgId === myOrgId && myRole === 'EXECUTIVE') {
-      if (st.role === 'EXEC' || st.role === 'HQ_HEAD') return i;
-    }
+    if (stageMatchesMe(chain[i], myUserId, myRole, myOrgId)) return i;
   }
   return -1;
+}
+
+function stageMatchesMe(st: ApprovalStage, myUserId: string, myRole: string, myOrgId: string | undefined): boolean {
+  // ① 정식 책임자
+  if (st.userId === myUserId) return true;
+  // ② leaderId 미지정 fallback
+  if (!st.userId && myOrgId) {
+    if (st.role === 'TEAM_LEAD' && myRole === 'TEAM_LEAD' && st.orgId === myOrgId) return true;
+    if (st.role === 'HQ_HEAD' && (myRole === 'TEAM_LEAD' || myRole === 'EXECUTIVE') && st.orgId === myOrgId) return true;
+    if (st.role === 'EXEC' && myRole === 'EXECUTIVE') return true;
+  }
+  // ③ 차순위 책임자 — 같은 조직 EXECUTIVE 면 목표 승인 인정
+  //    (정식 leader 가 다른 사람이지만 같은 조직 소속 EXEC = 부공장장·부부문장·부본부장)
+  if (st.userId && st.userId !== myUserId && st.orgId === myOrgId && myRole === 'EXECUTIVE') {
+    if (st.role === 'EXEC' || st.role === 'HQ_HEAD') return true;
+  }
+  return false;
+}
+
+/**
+ * 내가 담당하는 모든 단계 index — 대행(proxyUserId) 포함.
+ * 팀장 미지정 팀에서는 본부장이 1차(대행)와 본부장 단계 두 곳을 맡으므로 단일 index 로는 표현이 안 된다.
+ */
+export function myStageIdxsIn(
+  chain: ApprovalStage[],
+  myUserId: string,
+  myRole: string,
+  myOrgId: string | undefined,
+): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < chain.length; i++) {
+    if (stageMatchesMe(chain[i], myUserId, myRole, myOrgId) || chain[i].proxyUserId === myUserId) out.push(i);
+  }
+  return out;
 }
 
 /**
@@ -479,9 +507,8 @@ export function filterMyActionableGoals(
     const chain = buildApprovalChain(g, allOrgs, ownerRole);
     const currentIdx = currentPendingStageIdx(g, chain);
     if (currentIdx < 0) return false;  // 처리할 단계 없음
-    const myIdx = myStageIdxIn(chain, currentUserId, currentUserRole, myOrgId);
-    if (myIdx < 0) return false;  // 체인 미포함
-    return myIdx >= currentIdx;  // 현재 단계자 + 상위 단계자(모니터링) 포함
+    const myIdxs = myStageIdxsIn(chain, currentUserId, currentUserRole, myOrgId);
+    return myIdxs.some(i => i >= currentIdx);  // 현재 단계자 + 상위 단계자(모니터링) 포함
   });
 }
 
@@ -505,9 +532,9 @@ export function getApprovalRowState(
   const currentIdx = currentPendingStageIdx(goal, chain);
   if (currentIdx < 0) return { state: 'NONE' };
   const myOrgId = usersMap[currentUserId]?.organizationId;
-  const myIdx = myStageIdxIn(chain, currentUserId, currentUserRole, myOrgId);
-  if (myIdx < 0) return { state: 'NONE' };
-  if (myIdx === currentIdx) return { state: 'NEXT', myStage: chain[myIdx], pendingStage: chain[currentIdx] };
-  if (myIdx > currentIdx) return { state: 'UPSTREAM', myStage: chain[myIdx], pendingStage: chain[currentIdx] };
+  const myIdxs = myStageIdxsIn(chain, currentUserId, currentUserRole, myOrgId);
+  if (myIdxs.includes(currentIdx)) return { state: 'NEXT', myStage: chain[currentIdx], pendingStage: chain[currentIdx] };
+  const upIdx = myIdxs.find(i => i > currentIdx);
+  if (upIdx !== undefined) return { state: 'UPSTREAM', myStage: chain[upIdx], pendingStage: chain[currentIdx] };
   return { state: 'NONE' };
 }

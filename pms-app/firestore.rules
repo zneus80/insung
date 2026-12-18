@@ -86,15 +86,113 @@ service cloud.firestore {
     }
 
     // 목표
+    // ⚠️ 셀프 승인 차단(2026-12): 기존에는 소유자·팀장 누구나 status·승인 기록을 자유롭게 쓸 수 있어
+    //    본인 목표를 스스로 '승인됨'으로 만들 수 있었다.
+    //  · 임원·CEO·HR: 제한 없음(임원은 소관 조직의 최종 결재자)
+    //  · 팀장: 타인 목표는 제한 없음(결재). 본인 목표는 아래 '소유자 규칙' 적용
+    //  · 소유자: 본인에게 허용된 상태 전이만, 승인 기록(*ApprovedBy)은 삭제·수정요청 원복만 가능
+    //  · 같은 팀원·공동수행자(비소유자): 진행률·주간 정렬만
     match /goals/{goalId} {
       allow read: if isAuthenticated();
-      allow create: if isAuthenticated() &&
-        request.resource.data.userId == request.auth.uid;
+
+      function gNew() { return request.resource.data; }
+      function gOld() { return resource.data; }
+      function goalPriv() { return isExec() || isCeo() || isHrAdmin() || isHrMaster(); }
+
+      // 팀장이 다른 사람을 수행자로 지정(신규·재지정·수행자 변경 요청)하면서 본인 결재 단계를 자동 승인하는 경우
+      function leadAssignsOther() {
+        return isLead() && (
+          gNew().userId != request.auth.uid ||
+          (gNew().get('pendingOwnerId', null) != null && gNew().get('pendingOwnerId', null) != request.auth.uid)
+        );
+      }
+
+      // ── 생성 ──
+      function byCreateOk(f, selfOk) {
+        return gNew().get(f, null) == null || (selfOk && gNew().get(f, null) == request.auth.uid);
+      }
+      function allByCreateOk(selfOk) {
+        return byCreateOk('leadApprovedBy', selfOk) && byCreateOk('hqApprovedBy', selfOk)
+          && byCreateOk('approvedBy', selfOk) && byCreateOk('topApprovedBy', selfOk)
+          && byCreateOk('completionLeadApprovedBy', false) && byCreateOk('completionHqApprovedBy', false)
+          && byCreateOk('completionExecApprovedBy', false) && byCreateOk('completionTopApprovedBy', false)
+          && byCreateOk('abandonLeadApprovedBy', false) && byCreateOk('abandonExecApprovedBy', false)
+          && byCreateOk('abandonTopApprovedBy', false);
+      }
+      allow create: if isAuthenticated() && (
+        goalPriv() ||
+        // 본인 또는 다른 수행자 명의 — 임시저장·승인요청 상태로만(승인 기록 없이). 결재는 수행자의 결재선을 그대로 탄다.
+        (gNew().status in ['DRAFT', 'PENDING_APPROVAL'] && allByCreateOk(false)) ||
+        // 기타업무(일반업무)는 결재 없이 즉시 승인 — 본인 것만
+        (gNew().userId == request.auth.uid && gNew().status == 'APPROVED'
+          && gNew().get('goalType', '') == 'GENERAL' && gNew().get('generalType', '') == 'OTHER'
+          && allByCreateOk(false)) ||
+        // 팀장이 다른 수행자 명의로 작성 — 본인 결재 단계 자동 승인
+        (leadAssignsOther() && gNew().status in ['LEAD_APPROVED', 'APPROVED'] && allByCreateOk(true))
+      );
+
+      // ── 수정: 소유자 규칙 ──
+      function ownerStatusOk() {
+        let o = gOld().status;
+        let n = gNew().status;
+        return n == o
+          || (o in ['DRAFT', 'REJECTED'] && n in ['DRAFT', 'PENDING_APPROVAL', 'ABANDONED'])
+          || (o == 'PENDING_APPROVAL' && n == 'DRAFT')
+          || (o in ['APPROVED', 'IN_PROGRESS'] && n in ['IN_PROGRESS', 'COMPLETED', 'PENDING_ABANDON', 'PENDING_APPROVAL'])
+          // 완료·포기 요청 회수
+          || (o in ['COMPLETED', 'PENDING_ABANDON'] && n in ['APPROVED', 'IN_PROGRESS'])
+          // 수정 요청 회수 — 원래 승인됐던 목표로 복귀
+          || (o in ['PENDING_APPROVAL', 'LEAD_APPROVED'] && gOld().get('modifyRequestedBy', null) != null
+              && n in ['APPROVED', 'IN_PROGRESS'])
+          // 휴지통 복구 — 포기 확정(approvedBy 있음)은 복구 불가, 조직변경 자동 이관분은 가능
+          || (o == 'ABANDONED' && n == 'DRAFT'
+              && (gOld().get('approvedBy', null) == null || gOld().get('autoAbandonedByOrgChange', false) == true))
+          // 기타업무는 결재 없이 승인
+          || (n == 'APPROVED' && gOld().get('goalType', '') == 'GENERAL' && gOld().get('generalType', '') == 'OTHER')
+          // 팀장이 수행자를 다른 사람으로 지정하며 본인 단계 자동 승인
+          || (n in ['LEAD_APPROVED', 'APPROVED'] && o in ['DRAFT', 'REJECTED', 'APPROVED', 'IN_PROGRESS'] && leadAssignsOther());
+      }
+      // 승인 기록: 그대로 두거나, 지우거나, 수정요청 회수 시 스냅샷 값으로 원복하는 것만 허용
+      function byOwnerOk(f, selfOk) {
+        return gNew().get(f, null) == gOld().get(f, null)
+          || gNew().get(f, null) == null
+          || (gOld().get('modifyRequestedBy', null) != null
+              && gNew().get(f, null) == gOld().get('modifySnapshot', {}).get('approval', {}).get(f, null))
+          || (selfOk && gNew().get(f, null) == request.auth.uid);
+      }
+      function allByOwnerOk(selfOk) {
+        return byOwnerOk('leadApprovedBy', selfOk) && byOwnerOk('hqApprovedBy', selfOk)
+          && byOwnerOk('approvedBy', selfOk) && byOwnerOk('topApprovedBy', selfOk)
+          && byOwnerOk('completionLeadApprovedBy', false) && byOwnerOk('completionHqApprovedBy', false)
+          && byOwnerOk('completionExecApprovedBy', false) && byOwnerOk('completionTopApprovedBy', false)
+          && byOwnerOk('abandonLeadApprovedBy', false) && byOwnerOk('abandonExecApprovedBy', false)
+          && byOwnerOk('abandonTopApprovedBy', false);
+      }
+      // 수정요청 표시·스냅샷은 승인된 목표에서만 새로 만들 수 있다(임시저장 목표를 '수정요청 회수'로 승인 상태로 만드는 우회 차단)
+      function modifyMarkOk(f) {
+        return gNew().get(f, null) == gOld().get(f, null)
+          || gNew().get(f, null) == null
+          || gOld().status in ['APPROVED', 'IN_PROGRESS'];
+      }
+      function ownerUpdateOk() {
+        return ownerStatusOk()
+          // 수행자 변경은 임시저장·반려 상태에서만(승인된 목표는 pendingOwner 로 요청 → 최종 승인 시 결재자가 이관)
+          && (gNew().userId == gOld().userId || gOld().status in ['DRAFT', 'REJECTED'])
+          && modifyMarkOk('modifyRequestedBy') && modifyMarkOk('modifySnapshot')
+          && allByOwnerOk(leadAssignsOther());
+      }
+      // ── 수정: 같은 팀원·공동수행자(비소유자) — 진행률 역류·주간 정렬만 ──
+      function progressOnlyOk() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['progress', 'status', 'updatedAt', 'weeklyOrder'])
+          && (gNew().status == gOld().status || (gOld().status == 'APPROVED' && gNew().status == 'IN_PROGRESS'))
+          && (gNew().get('progress', 0) == gOld().get('progress', 0) || gOld().status in ['APPROVED', 'IN_PROGRESS']);
+      }
       allow update: if isAuthenticated() && (
-        resource.data.userId == request.auth.uid ||
-        // 공동과제: 같은 팀(조직) 멤버가 주간보고에서 진행률 역류 (v0.9 팀공유)
-        resource.data.organizationId == userOrg() ||
-        isLead() || isExec() || isCeo() || isHrAdmin()
+        goalPriv() ||
+        (isLead() && gOld().userId != request.auth.uid) ||
+        (gOld().userId == request.auth.uid && ownerUpdateOk()) ||
+        ((gOld().organizationId == userOrg() || request.auth.uid in gOld().get('collaboratorIds', []))
+          && progressOnlyOk())
       );
       // 영구 삭제: 본인 목표 중 휴지통(trashedAt)에 있고 '포기(ABANDONED)가 아닌' 것만.
       //   포기 목표는 인사평가 기록 보존을 위해 영구 삭제 금지(본인 화면 제거는 softDeletedAt 로 처리).
