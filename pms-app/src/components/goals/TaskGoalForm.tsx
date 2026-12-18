@@ -102,6 +102,22 @@ export default function TaskGoalForm({
     getOrganizations().then(setAllOrgs).catch(() => {});
   }, [open, editGoal]);
 
+  // 신규 목표 — 수행자가 팀원이면 소속 팀의 팀장을 공동 수행자로 기본 포함(목록에서 빼면 제외 가능).
+  // 수행자별로 한 번만 적용한다 → 사용자가 팀장을 뺀 뒤에는 다시 넣지 않는다. 수정 화면에는 적용하지 않는다.
+  const leadDefaultForRef = useRef<string | null>(null);
+  useEffect(() => { if (!open) leadDefaultForRef.current = null; }, [open]);
+  useEffect(() => {
+    if (!open || editGoal || !ownerId || users.length === 0 || allOrgs.length === 0) return;
+    if (leadDefaultForRef.current === ownerId) return;
+    const owner = users.find(u => u.id === ownerId);
+    if (!owner) return;
+    leadDefaultForRef.current = ownerId;
+    if (owner.role !== 'MEMBER') return;
+    const leadId = allOrgs.find(o => o.id === owner.organizationId)?.leaderId;
+    if (!leadId || leadId === ownerId || !users.some(u => u.id === leadId)) return;
+    setCollaboratorIds(prev => (prev.includes(leadId) ? prev : [...prev, leadId]));
+  }, [open, editGoal, ownerId, users, allOrgs]);
+
   // (sendApprovalNotification 제거됨 — handleSubmit 내 postSubmitNotifications 가 통합 처리)
 
   // ── KPI(성과지표) 편집 ──

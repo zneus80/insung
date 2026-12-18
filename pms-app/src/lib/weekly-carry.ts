@@ -23,8 +23,9 @@ export function toCarriedItem(
   transform: (i: SimpleTaskItem) => SimpleTaskItem = i => i,
   newId: () => string = () => crypto.randomUUID(),
 ): SimpleTaskItem {
-  const { carriedBase: _b, ...rest } = src; // 원본이 갖고 있던 기준문구는 넘기지 않음(아래에서 새로 기록)
-  void _b;
+  // 원본이 갖고 있던 기준문구·팀장 지정(starredBy)은 넘기지 않음(계획 항목의 것이 실적 항목으로 옮겨가지 않게)
+  const { carriedBase: _b, starredBy: _s, ...rest } = src;
+  void _b; void _s;
   return transform({
     ...rest,
     id: newId(),
@@ -60,7 +61,11 @@ export function mergeCarriedItems(
     if (isEdited(e, src)) return e; // 다음 주에서 손댄 항목 — 보존
     // 손대지 않은 항목 — 계획 변경을 따라가되 id·별표는 유지
     const fresh = toCarriedItem(src, transform, () => e.id);
-    return e.important !== undefined ? { ...fresh, important: e.important } : fresh;
+    return {
+      ...fresh,
+      ...(e.important !== undefined ? { important: e.important } : {}),
+      ...(e.starredBy?.length ? { starredBy: e.starredBy } : {}), // 팀장이 지정한 주요 일반업무 표시도 유지
+    };
   });
 
   // 계획에서 삭제된 이월 항목: 손대지 않았으면 함께 제거, 수정했으면 보존

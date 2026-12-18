@@ -1,4 +1,5 @@
 import type { SimpleTaskItem } from '@/types';
+import { toggleStarredBy } from './major-general';
 
 /**
  * 팀 주간보고 '변경분' 저장.
@@ -18,6 +19,8 @@ export type WeeklyOp =
   /** 항목 일부 필드만 변경(별표 등). 그 사이 삭제됐으면 아무 것도 하지 않음. */
   | { kind: 'patchItem'; section: WeeklySection; id: string; patch: Partial<SimpleTaskItem> }
   | { kind: 'deleteItem'; section: WeeklySection; id: string }
+  /** 팀장 별표(실적 항목) — 팀장 본인 id 를 starredBy 에 추가·제거. 작성자 별표(important)와 별개. */
+  | { kind: 'setLeadStar'; id: string; userId: string; on: boolean }
   /** 목표 1건의 진행률만 변경 — 다른 목표의 진행률은 건드리지 않음 */
   | { kind: 'setProgress'; goalId: string; value: number };
 
@@ -39,11 +42,29 @@ export function applyWeeklyOps(body: WeeklyBody, ops: WeeklyOp[]): WeeklyBody {
       if (gp[op.goalId] !== op.value) gp = { ...gp, [op.goalId]: op.value };
       continue;
     }
+    if (op.kind === 'setLeadStar') {
+      if (hd.some(i => i.id === op.id)) {
+        hd = hd.map(i => {
+          if (i.id !== op.id) return i;
+          const { starredBy, ...rest } = i;
+          const next = toggleStarredBy(starredBy, op.userId, op.on);
+          return next ? { ...rest, starredBy: next } : rest;
+        });
+      }
+      continue;
+    }
     const list = op.section === 'hd' ? hd : wd;
     let next = list;
     if (op.kind === 'upsertItem') {
+      // 수정 저장 — 편집 폼이 다루지 않는 '팀장 지정(starredBy)'은 서버의 현재 값을 유지한다
+      //   (폼을 열어 둔 사이 팀장이 지정·해제한 것을 덮어쓰지 않게)
+      const keep = (cur: SimpleTaskItem): SimpleTaskItem => {
+        const { starredBy: _drop, ...rest } = op.item;
+        void _drop;
+        return cur.starredBy?.length ? { ...rest, starredBy: cur.starredBy } : rest;
+      };
       next = list.some(i => i.id === op.item.id)
-        ? list.map(i => (i.id === op.item.id ? op.item : i))
+        ? list.map(i => (i.id === op.item.id ? keep(i) : i))
         : [...list, op.item];
     } else if (op.kind === 'patchItem') {
       if (list.some(i => i.id === op.id)) next = list.map(i => (i.id === op.id ? { ...i, ...op.patch } : i));

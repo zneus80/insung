@@ -850,6 +850,9 @@ export interface SimpleTaskItem {
   /** 실적 참여 인원 — 핵심업무(목표연동) 실적 항목에서 이 업무에 참여한 수행자 userId 목록.
    *  AI 성과요약 시 작성자뿐 아니라 참여자의 실적으로도 집계하기 위함. (v0.9.2) */
   participantIds?: string[];
+  /** 이 일반업무를 '본인의 주요 일반업무'로 지정한 팀장 userId 목록(작성자가 아닌 사람).
+   *  작성자 본인의 별표는 important. 두 표시는 독립이며 연 5개 한도도 각자 센다. */
+  starredBy?: string[];
 }
 
 export interface WeeklyTask {

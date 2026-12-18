@@ -1,12 +1,13 @@
 'use client';
 
+import { isMajorGeneralFor, listMajorGeneral, toggleStarredBy } from '@/lib/major-general';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import {
   getGoalsByUser, getWeeklyTasksByMembersAndYear, listInnovationActivitiesByUser,
   getSelfEvaluation, upsertSelfEvaluation, upsertIndividualEvaluation,
-  getOrganizations, getAllUsers, setWeeklyItemImportant, getTeamWeeklyTasksByYear,
+  getOrganizations, getAllUsers, setWeeklyItemImportant, setWeeklyItemLeadStar, getScopeTeamWeeklyTasksByYear,
   requestSelfEvalEdit, withdrawSelfEvalEditRequest, getHrAdmins, createNotification,
 } from '@/lib/firestore';
 import { notifyEvalReviewer } from '@/lib/eval-notifications';
@@ -28,21 +29,19 @@ type Starred = { id: string; title: string };
 type Innov = { id: string; name: string; type: InnovationActivityType; instructed?: boolean };
 const MAX_STARS = 5; // 주요 일반업무 별표 — 1인당 연간 5개
 
-// 주간보고 문서에서 본인의 별표(중요) 일반업무 목록 계산 — 항목 id 중복 제거(주차 오름차순)
-function computeStarred(docs: WeeklyTask[], uid: string): Starred[] {
-  const seen = new Set<string>();
-  return docs
-    .flatMap(t => (t.hasDoneItems ?? []).map(i => ({ i, owner: i.authorId ?? t.userId })))
-    .filter(x => x.i.important && !x.i.goalId && x.owner === uid)
-    .map(x => ({ id: x.i.id, title: (x.i.title || x.i.content || '').trim() }))
-    .filter(x => x.title && !seen.has(x.id) && (seen.add(x.id), true));
+// 본인의 주요 일반업무 목록 — 본인 작성분 별표 + (팀장) 다른 사람 업무를 본인 주요 업무로 지정한 것
+function computeStarred(mineDocs: WeeklyTask[], scopeDocs: WeeklyTask[], uid: string): Starred[] {
+  return listMajorGeneral([...mineDocs, ...scopeDocs], uid);
 }
 // 팝업 표시용 — 주차별 팀 전체 일반업무(별표 대상 후보) 묶음, 최근 주차부터 역순
+// important: '내 주요 일반업무'로 지정돼 있는가 — 본인 작성분은 별표, 다른 사람 작성분은 내가(팀장) 지정했는지
 type FindItem = { id: string; title: string; important: boolean; authorId: string; authorName: string; isMine: boolean };
-type FindRow = { week: number; weekStart: Date; weekEnd: Date; items: FindItem[] };
+type FindRow = { orgId: string; week: number; weekStart: Date; weekEnd: Date; items: FindItem[] };
+// docs: 본인 소속 팀 + (책임자인 경우) 책임 조직·산하 팀 문서. 그 팀들의 일반업무 전체를 보여준다.
 function buildGeneralByWeek(docs: WeeklyTask[], uid: string, nameById: Record<string, string>): FindRow[] {
   return docs
     .map(d => ({
+      orgId: d.organizationId,
       week: d.weekNumber,
       weekStart: d.weekStart,
       weekEnd: d.weekEnd,
@@ -53,7 +52,7 @@ function buildGeneralByWeek(docs: WeeklyTask[], uid: string, nameById: Record<st
           return {
             id: i.id,
             title: (i.title || i.content || '').trim(),
-            important: !!i.important,
+            important: isMajorGeneralFor(i, d.userId, uid),
             authorId,
             authorName: nameById[authorId] ?? i.authorName ?? '팀원',
             isMine: authorId === uid,
@@ -66,18 +65,6 @@ function buildGeneralByWeek(docs: WeeklyTask[], uid: string, nameById: Record<st
     .filter(r => r.items.length > 0)
     .sort((a, b) => b.week - a.week);
 }
-// 작성자별 현재 별표 개수(연 5개 제한 판정용)
-function countStarsByAuthor(docs: WeeklyTask[]): Record<string, number> {
-  const m: Record<string, number> = {};
-  for (const d of docs) for (const i of (d.hasDoneItems ?? [])) {
-    if (i.important && !i.goalId) {
-      const a = i.authorId ?? d.userId ?? '';
-      if (a) m[a] = (m[a] ?? 0) + 1;
-    }
-  }
-  return m;
-}
-
 export default function SelfEvalPage() {
   const { userProfile } = useAuth();
   const { beforePeriod, startDate } = useEvalPeriod(); // 평가기간 전 — 제출만 차단(작성·임시저장 허용)
@@ -116,7 +103,7 @@ export default function SelfEvalPage() {
       const [goalsList, wtDocsRaw, teamDocsRaw, allUsers, innovAll, se] = await Promise.all([
         getGoalsByUser(userProfile.id, year),
         getWeeklyTasksByMembersAndYear([{ id: userProfile.id, organizationId: userProfile.organizationId }], year),
-        getTeamWeeklyTasksByYear(userProfile.organizationId, year),
+        getScopeTeamWeeklyTasksByYear(userProfile.id, userProfile.organizationId, year),
         getAllUsers(),
         listInnovationActivitiesByUser(userProfile.id),
         getSelfEvaluation(userProfile.id, year),
@@ -129,7 +116,7 @@ export default function SelfEvalPage() {
       setWtDocs(wtDocsRaw);
       setTeamDocs(teamDocsRaw);
       setNameById(Object.fromEntries(allUsers.map(u => [u.id, u.name])));
-      setStarred(computeStarred(wtDocsRaw, userProfile.id));
+      setStarred(computeStarred(wtDocsRaw, teamDocsRaw, userProfile.id));
       // TDS 지시자(수행자 아님)는 서술 없이 '(지시)' 표시만 — 상위 평가자 확인용
       setInnov(innovAll.filter(a => a.year === year).map(a => ({
         id: a.id,
@@ -182,40 +169,46 @@ export default function SelfEvalPage() {
     () => buildGeneralByWeek(teamDocs, userProfile?.id ?? '', nameById),
     [teamDocs, userProfile?.id, nameById],
   );
-  // 작성자별 별표 개수 — 연 5개 제한 판정(본인·타 팀원 각각 적용)
-  const starCountByAuthor = useMemo(() => countStarsByAuthor(teamDocs), [teamDocs]);
+  // 팀장(팀장 역할 본부장·사업소장 포함)은 다른 사람이 쓴 일반업무도 본인의 주요 일반업무로 지정할 수 있다
+  const canStarOthers = userProfile?.role === 'TEAM_LEAD';
 
-  // 팝업에서 별표 토글 — 팀 주간보고 문서에 즉시 반영. 작성자별 5개 제한. 본인 분이면 자기평가 목록도 동기화.
+  // 팝업에서 '내 주요 일반업무' 지정/해제 — 팀 주간보고 문서에 즉시 반영. 1인당 연 5개.
+  //  · 본인 작성분: 별표(important) — 주간보고 화면의 별표와 같은 것
+  //  · 다른 사람 작성분(팀장만): 본인 지정(starredBy) — 작성자의 별표·한도와는 무관
   async function toggleStarFromFind(row: FindRow, item: FindItem) {
     if (!userProfile || readOnly) return;
-    if (!item.isMine) return; // 다른 작성자 업무는 지정 불가(보기 전용)
+    if (!item.isMine && !canStarOthers) return; // 팀원은 본인 작성분만
+    const uid = userProfile.id;
     const turningOn = !item.important;
-    if (turningOn && (starCountByAuthor[item.authorId] ?? 0) >= MAX_STARS) {
-      toast.error(item.isMine
-        ? `주요 일반업무 별표는 1인당 연간 ${MAX_STARS}개까지만 지정할 수 있습니다.`
-        : `${item.authorName}님의 주요 일반업무 별표가 이미 ${MAX_STARS}개입니다.`);
+    if (turningOn && starred.length >= MAX_STARS) {
+      toast.error(`주요 일반업무 별표는 1인당 연간 ${MAX_STARS}개까지만 지정할 수 있습니다.`);
       return;
     }
     setTogglingId(item.id);
     try {
-      const ok = await setWeeklyItemImportant(
-        { kind: 'team', orgId: userProfile.organizationId }, year, row.week, item.id, turningOn);
+      const ok = item.isMine
+        ? await setWeeklyItemImportant({ kind: 'team', orgId: row.orgId }, year, row.week, item.id, turningOn)
+        : await setWeeklyItemLeadStar(row.orgId, year, row.week, item.id, uid, turningOn);
       if (!ok) { toast.error('주간보고 항목을 찾지 못했습니다. 새로고침 후 다시 시도해주세요.'); return; }
-      // 팀 원본 로컬 반영 → 팝업 체크·작성자 카운트 갱신
+      // 로컬 반영 → 팝업 체크·내 별표 수·자기평가 '주요 일반업무' 목록 갱신 (항목 id 는 전체에서 유일)
       const flip = (docs: WeeklyTask[]) => docs.map(d =>
         d.weekNumber === row.week
-          ? { ...d, hasDoneItems: (d.hasDoneItems ?? []).map(i => i.id === item.id ? { ...i, important: turningOn } : i) }
+          ? { ...d, hasDoneItems: (d.hasDoneItems ?? []).map(i => {
+              if (i.id !== item.id) return i;
+              if (item.isMine) return { ...i, important: turningOn };
+              const { starredBy, ...rest } = i;
+              const list = toggleStarredBy(starredBy, uid, turningOn);
+              return list ? { ...rest, starredBy: list } : rest;
+            }) }
           : d);
-      setTeamDocs(prev => flip(prev));
-      // 본인 작성분이면 자기평가 '주요 일반업무' 목록에도 반영
-      if (item.isMine) {
-        const nextMine = flip(wtDocs);
-        setWtDocs(nextMine);
-        setStarred(computeStarred(nextMine, userProfile.id));
-      }
+      const nextTeam = flip(teamDocs);
+      const nextMine = flip(wtDocs);
+      setTeamDocs(nextTeam);
+      setWtDocs(nextMine);
+      setStarred(computeStarred(nextMine, nextTeam, uid));
       toast.success(turningOn
-        ? (item.isMine ? '주요 일반업무로 지정했습니다.' : `${item.authorName}님 업무를 별표 지정했습니다.`)
-        : '별표를 해제했습니다.');
+        ? (item.isMine ? '주요 일반업무로 지정했습니다.' : `${item.authorName}님이 작성한 업무를 내 주요 일반업무로 지정했습니다.`)
+        : '지정을 해제했습니다.');
     } catch (e) {
       console.error('[업무 찾기 별표] 실패:', e);
       toast.error('별표 변경에 실패했습니다.');
@@ -516,7 +509,11 @@ export default function SelfEvalPage() {
             <div className="flex items-center justify-between border-b border-gray-100 px-5 py-4">
               <div>
                 <h3 className="text-base font-semibold text-gray-900 flex items-center gap-1.5"><Search className="h-4 w-4 text-amber-500" /> 업무 찾기</h3>
-                <p className="text-xs text-gray-400 mt-0.5">팀 전체 일반업무입니다. 별표(★)는 <b>본인 작성분만</b> 지정할 수 있으며, 주간보고와 자기평가에 함께 반영됩니다. (연 {MAX_STARS}개)</p>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  {canStarOthers
+                    ? <>팀 전체 일반업무입니다. 본인 작성분은 별표(노랑), <b>팀원이 작성한 업무는 팀장 별표(남색)</b>로 지정합니다. 주간보고의 별표와 같은 값이며, 팀원 본인의 별표·개수에는 영향이 없습니다. (연 {MAX_STARS}개)</>
+                    : <>팀 전체 일반업무입니다. 별표(★)는 <b>본인 작성분만</b> 지정할 수 있으며, 주간보고와 자기평가에 함께 반영됩니다. (연 {MAX_STARS}개)</>}
+                </p>
               </div>
               <button onClick={() => setFindOpen(false)} className="shrink-0 rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 transition-colors">
                 <X className="h-4 w-4" />
@@ -532,29 +529,30 @@ export default function SelfEvalPage() {
               {generalByWeek.length === 0 ? (
                 <p className="text-sm text-gray-400 text-center py-8">팀 주간보고에 작성된 일반업무가 없습니다.</p>
               ) : generalByWeek.map(row => (
-                <div key={row.week} className="space-y-1.5">
+                <div key={`${row.orgId}_${row.week}`} className="space-y-1.5">
                   <p className="text-xs font-semibold text-gray-500">
                     {year}년 {row.week}주차 <span className="font-normal text-gray-400">({fmtShort(row.weekStart)} ~ {fmtShort(row.weekEnd)})</span>
                   </p>
                   <div className="rounded-lg border border-gray-100 divide-y divide-gray-50 overflow-hidden">
                     {row.items.map(item => {
-                      const atLimit = !item.important && (starCountByAuthor[item.authorId] ?? 0) >= MAX_STARS;
-                      const disabled = !item.isMine || togglingId === item.id || atLimit;
+                      const selectable = item.isMine || canStarOthers;
+                      const atLimit = !item.important && starred.length >= MAX_STARS;
+                      const disabled = !selectable || togglingId === item.id || atLimit;
                       return (
                         <button key={item.id} type="button"
                           disabled={disabled}
                           onClick={() => toggleStarFromFind(row, item)}
                           className={cn('w-full flex items-start gap-2.5 px-3 py-2.5 text-left transition-colors',
                             item.important ? 'bg-amber-50/70' : '',
-                            !item.isMine ? 'cursor-default' : (item.important ? 'hover:bg-amber-50' : 'hover:bg-gray-50'),
-                            atLimit && item.isMine && 'opacity-50 cursor-not-allowed')}
-                          title={!item.isMine ? '다른 작성자의 업무는 지정할 수 없습니다.'
+                            !selectable ? 'cursor-default' : (item.important ? 'hover:bg-amber-50' : 'hover:bg-gray-50'),
+                            atLimit && selectable && 'opacity-50 cursor-not-allowed')}
+                          title={!selectable ? '다른 작성자의 업무는 지정할 수 없습니다.'
                             : atLimit ? `별표가 이미 ${MAX_STARS}개입니다.`
-                            : (item.important ? '별표 해제' : '주요 일반업무로 지정')}>
+                            : (item.important ? '별표 해제' : (item.isMine ? '주요 일반업무로 지정' : '팀장 별표 — 내 주요 일반업무로 지정'))}>
                           <Star className={cn('h-4 w-4 shrink-0 mt-0.5',
-                            item.important ? 'fill-amber-400 text-amber-500' : (item.isMine ? 'text-gray-300' : 'text-gray-200'))} />
+                            item.important ? (item.isMine ? 'fill-amber-400 text-amber-500' : 'fill-indigo-400 text-indigo-500') : (selectable ? 'text-gray-300' : 'text-gray-200'))} />
                           <span className="flex-1 min-w-0">
-                            <span className={cn('text-sm', item.important ? 'text-gray-900 font-medium' : (item.isMine ? 'text-gray-700' : 'text-gray-500'))}>{item.title}</span>
+                            <span className={cn('text-sm', item.important ? 'text-gray-900 font-medium' : (selectable ? 'text-gray-700' : 'text-gray-500'))}>{item.title}</span>
                             <span className={cn('ml-2 shrink-0 inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium align-middle',
                               item.isMine ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-100 text-gray-500')}>
                               {item.isMine ? '나' : item.authorName}

@@ -1,6 +1,7 @@
 'use client';
 
 import { toCarriedItem } from '@/lib/weekly-carry';
+import { listMajorGeneral, MAX_MAJOR_GENERAL } from '@/lib/major-general';
 import { applyWeeklyOps, EMPTY_WEEKLY_BODY, type WeeklyOp, type WeeklyBody, type WeeklySection } from '@/lib/weekly-ops';
 import { useEffect, useState, useRef, useCallback, Fragment } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
@@ -9,6 +10,7 @@ import {
   getTeamWeeklyTask,
   getWeeklyTasksByMembersAndYear,
   applyTeamWeeklyOps,
+  getScopeTeamWeeklyTasksByYear,
   carryTeamWeeklyIfMissing,
   syncNextWeekCarried,
   subscribeTeamWeeklyTask,
@@ -692,6 +694,10 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
 
+  // 팀장 별표 — 팀장(팀장 역할 본부장·사업소장 포함)이 다른 사람의 일반업무를 본인의 주요 일반업무로 지정
+  const { userProfile: viewerProfile } = useAuth();
+  const isLeadViewer = viewerProfile?.role === 'TEAM_LEAD';
+
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const carriedRef = useRef(false);
   // 동시 편집 안전 저장 — 화면 전체가 아니라 '변경분(ops)'만 모아 보낸다.
@@ -945,10 +951,10 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
       const authorId = item.authorId ?? currentUser.id;
       try {
         const yearDocs = await getWeeklyTasksByMembersAndYear([{ id: authorId, organizationId: orgId }], year);
-        const starred = yearDocs
-          .flatMap(t => (t.hasDoneItems ?? []).map(i => ({ i, owner: i.authorId ?? t.userId })))
-          .filter(x => x.i.important && !x.i.goalId && x.owner === authorId);
-        if (starred.length >= 5) {
+        // 작성자 본인 별표 + (작성자가 팀장이면) 다른 사람 업무를 본인 주요 업무로 지정한 것까지 합산
+        const scopeDocs = await getScopeTeamWeeklyTasksByYear(authorId, orgId, year).catch(() => []);
+        const starred = listMajorGeneral([...yearDocs, ...scopeDocs], authorId);
+        if (starred.length >= MAX_MAJOR_GENERAL) {
           toast.error('주요 일반업무 별표는 1인당 연간 5개까지만 지정할 수 있습니다.');
           return;
         }
@@ -958,6 +964,29 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
     if (section === 'hd') setHasDoneItems(n); else setWillDoItems(n);
     // 별표만 변경 — 그사이 다른 사람이 고친 문구는 건드리지 않는다
     queueOps([{ kind: 'patchItem', section, id, patch: { important: !item.important } }]);
+  }
+
+  /** 팀장 별표 토글 — 작성자 별표와 별개. 자기평가 '업무 찾기'의 팀장 별표와 같은 값. 팀장 1인당 연 5개(본인 작성분 별표 포함). */
+  async function toggleLeadStar(id: string) {
+    if (yearLocked) { toast.error(`${year}년은 확정된 연도입니다.`); return; }
+    const item = hasDoneItems.find(i => i.id === id);
+    if (!item || item.goalId) return;
+    const turningOn = !(item.starredBy ?? []).includes(currentUser.id);
+    if (turningOn) {
+      try {
+        const [mine, scope] = await Promise.all([
+          getWeeklyTasksByMembersAndYear([{ id: currentUser.id, organizationId: orgId }], year),
+          getScopeTeamWeeklyTasksByYear(currentUser.id, orgId, year),
+        ]);
+        if (listMajorGeneral([...mine, ...scope], currentUser.id).length >= MAX_MAJOR_GENERAL) {
+          toast.error('주요 일반업무 별표는 1인당 연간 5개까지만 지정할 수 있습니다.');
+          return;
+        }
+      } catch { /* 집계 실패 시 통과 */ }
+    }
+    const op: WeeklyOp = { kind: 'setLeadStar', id, userId: currentUser.id, on: turningOn };
+    setHasDoneItems(applyWeeklyOps({ hasDoneItems, willDoItems, goalProgress }, [op]).hasDoneItems);
+    queueOps([op]);
   }
 
   function renderItemRow(section: 'hd' | 'wd', item: SimpleTaskItem, isGreen: boolean) {
@@ -981,6 +1010,22 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
         {isGreen && !(editable && !yearLocked) && item.important && !item.goalId && (
           <Star className="h-4 w-4 shrink-0 mt-0.5 text-amber-500 fill-amber-400" />
         )}
+        {/* 팀장 별표(남색) — 다른 사람이 쓴 일반업무를 팀장이 본인의 주요 일반업무로 지정. 작성자 별표(노랑)와 별개 */}
+        {(() => {
+          if (!isGreen || item.goalId) return null;
+          const mineLead = (item.starredBy ?? []).includes(currentUser.id);
+          const canToggle = isLeadViewer && editable && !yearLocked && (item.authorId ?? '') !== currentUser.id;
+          if (canToggle) return (
+            <button onClick={() => toggleLeadStar(item.id)} title={mineLead ? '팀장 별표 해제' : '팀장 별표 (내 자기평가 주요 일반업무로 지정, 연 5개)'}
+              className={cn('shrink-0 mt-0.5 rounded p-0.5 transition-colors', mineLead ? 'text-indigo-500' : 'text-gray-300 hover:text-indigo-400')}>
+              <Star className={cn('h-4 w-4', mineLead && 'fill-indigo-400')} />
+            </button>
+          );
+          if ((item.starredBy?.length ?? 0) > 0) return (
+            <span title="팀장이 주요 일반업무로 지정한 업무" className="shrink-0 mt-1"><Star className="h-3.5 w-3.5 text-indigo-400 fill-indigo-300" /></span>
+          );
+          return null;
+        })()}
         <div className="flex-1 min-w-0">
           {hasTitle ? (
             <>

@@ -26,6 +26,7 @@ import {
 import { db, auth } from './firebase';
 import { applyWeeklyOps, type WeeklyOp, type WeeklyBody } from './weekly-ops';
 import { mergeCarriedItems, sameItemList } from './weekly-carry';
+import { toggleStarredBy } from './major-general';
 import { USE_EVAL_READ_PROXY } from './feature-flags';
 import type { User, Organization, Goal, GoalHistory, ProgressUpdate, OneOnOne, OneOnOneQuestion, OrganizationEvaluation, IndividualEvaluation, IndividualEvalStatus, SelfEvaluation, SelfEvalGoalEntry, EvaluationCycle, Mileage, AnnualGoal, Invitation, OrgGradeHistory, DivisionGradeQuota, EvaluationGrade, YearEndEval, MentoringForm, Announcement, Award, AppNotification, WeeklyTask, WeeklyTaskItem, LeadCommentEntry, SimpleTaskItem, InnovationActivity, WeightChangeRequest, Attendance } from '@/types';
 
@@ -2906,6 +2907,38 @@ export async function setWeeklyItemImportant(
   });
 }
 
+/**
+ * 팀장이 다른 사람의 일반업무를 '본인의 주요 일반업무'로 지정/해제 (starredBy 에 본인 id 추가·제거) — 트랜잭션.
+ * 작성자의 별표(important)는 건드리지 않는다. 반환: 항목을 찾아 반영했으면 true.
+ */
+export async function setWeeklyItemLeadStar(
+  orgId: string, year: number, week: number, itemId: string, userId: string, on: boolean,
+): Promise<boolean> {
+  const ref = doc(db, COLLECTIONS.WEEKLY_TASKS, teamWeeklyDocId(orgId, year, week));
+  return runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return false;
+    const hd: SimpleTaskItem[] = (snap.data().hasDoneItems ?? []) as SimpleTaskItem[];
+    let found = false;
+    const next = hd.map(i => {
+      if (i.id !== itemId) return i;
+      found = true;
+      const { starredBy, ...rest } = i;
+      const list = toggleStarredBy(starredBy, userId, on);
+      return list ? { ...rest, starredBy: list } : rest;
+    });
+    if (!found) return false;
+    tx.update(ref, { hasDoneItems: next, updatedAt: serverTimestamp() });
+    return true;
+  });
+}
+
+/** 본인 귀속 범위(소속 팀 + 책임 조직·산하)의 연간 팀 주간문서 원본 — 주요 일반업무 집계·'업무 찾기'용 */
+export async function getScopeTeamWeeklyTasksByYear(userId: string, ownOrgId: string, year: number): Promise<WeeklyTask[]> {
+  const ids = await getWeeklyScopeOrgIds(userId, ownOrgId).catch(() => [ownOrgId].filter(Boolean));
+  return (await Promise.all(ids.map(o => getTeamWeeklyTasksByYear(o, year)))).flat();
+}
+
 export async function upsertWeeklyTask(
   userId: string, year: number, week: number,
   orgId: string, weekStart: Date, weekEnd: Date,
@@ -3089,7 +3122,42 @@ async function applyViewScopeWeekly(tasks: WeeklyTask[]): Promise<WeeklyTask[]> 
     .map(t => ({ ...t, hasDoneItems: clean(t.hasDoneItems), willDoItems: clean(t.willDoItems) }));
 }
 
-type WeeklyMember = { id: string; organizationId: string };
+type WeeklyMember = { id: string; organizationId: string; ledOrgIds?: string[] };
+
+/**
+ * 본인이 책임자(leaderId)인 조직과 그 산하 조직 전체.
+ * 상위 조직 책임자(팀장 역할 본부장·사업소장 등)는 산하 팀 주간보고에 직접 쓰므로,
+ * 그 문서의 본인 작성분도 본인 실적(자기평가 별표·평가자 화면·별표 개수)으로 귀속한다.
+ */
+export function ledOrgScope(userId: string, orgs: OrgTreeCache): string[] {
+  const children = new Map<string, string[]>();
+  for (const o of orgs.values()) if (o.parentId) children.set(o.parentId, [...(children.get(o.parentId) ?? []), o.id]);
+  const out = new Set<string>();
+  const stack = [...orgs.values()].filter(o => o.leaderId === userId).map(o => o.id);
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (out.has(id)) continue;
+    out.add(id);
+    stack.push(...(children.get(id) ?? []));
+  }
+  return [...out];
+}
+
+/** 주간 실적 귀속 범위(본인 소속 + 책임 조직·산하) 조직 id — 자기평가 '업무 찾기' 등 화면용 */
+export async function getWeeklyScopeOrgIds(userId: string, ownOrgId: string): Promise<string[]> {
+  const led = ledOrgScope(userId, await loadOrgTreeCache());
+  return [...new Set([ownOrgId, ...led].filter(Boolean))];
+}
+
+async function withLedOrgs(members: WeeklyMember[]): Promise<WeeklyMember[]> {
+  try {
+    const orgs = await loadOrgTreeCache();
+    return members.map(m => ({ ...m, ledOrgIds: ledOrgScope(m.id, orgs) }));
+  } catch (e) {
+    console.error('[주간 귀속] 조직 조회 실패 — 본인 소속만 적용:', e);
+    return members;
+  }
+}
 
 /** 팀 문서를 멤버별 WeeklyTask[] 로 분해 — 항목을 authorId 로 귀속. 레거시 개인 문서는 미커버 (member,week)만 보강. */
 function explodeTeamDocsToMembers(
@@ -3101,8 +3169,8 @@ function explodeTeamDocsToMembers(
     // 한 멤버의 같은 주차 실적은 단일 문서로 누적 — 본인 작성분(같은 팀) + 참여분(타 팀 핵심업무 실적 포함)
     const byWeek = new Map<number, WeeklyTask>();
     for (const td of teamDocs) {
-      const sameOrg = td.organizationId === m.organizationId;
-      // 작성자 귀속(레거시 폴백 포함)은 같은 조직 문서에서만
+      // 작성자 귀속(레거시 폴백 포함)은 본인 소속 조직 + 본인이 책임자인 조직·산하 조직 문서에서만
+      const sameOrg = td.organizationId === m.organizationId || (m.ledOrgIds ?? []).includes(td.organizationId);
       const authored = (i: SimpleTaskItem) => sameOrg && (i.authorId ?? td.userId) === m.id;
       // 참여 귀속 — 핵심업무 실적(Has Done)에 참여인원으로 지정된 경우(작성자 본인 항목과 중복 제외)
       const participated = (i: SimpleTaskItem) => (i.participantIds ?? []).includes(m.id) && (i.authorId ?? td.userId) !== m.id;
@@ -3202,7 +3270,8 @@ export async function getWeeklyTasksByMembersAndYear(
   members: WeeklyMember[], year: number
 ): Promise<WeeklyTask[]> {
   if (!members.length) return [];
-  const orgIds = [...new Set(members.map(m => m.organizationId).filter(Boolean))];
+  members = await withLedOrgs(members);
+  const orgIds = [...new Set(members.flatMap(m => [m.organizationId, ...(m.ledOrgIds ?? [])]).filter(Boolean))];
   const memberIds = members.map(m => m.id);
   // 팀 문서: orgId × 1..53 직접 조회(인덱스 불필요)
   const teamIds: string[] = [];
@@ -3235,6 +3304,7 @@ export async function getWeeklyTasksByMembersAndYearAllOrgs(
   members: WeeklyMember[], year: number
 ): Promise<WeeklyTask[]> {
   if (!members.length) return [];
+  members = await withLedOrgs(members);
   const snap = await getDocs(query(collection(db, COLLECTIONS.WEEKLY_TASKS), where('year', '==', year)));
   const all = snap.docs.map(d => toWeeklyTask(d));
   const teamAll = all.filter(t => !!t.teamOrgId);
