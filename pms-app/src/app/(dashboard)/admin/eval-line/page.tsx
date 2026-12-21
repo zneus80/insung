@@ -113,6 +113,8 @@ function EvalLineContent() {
   );
 }
 
+const roleLabel = (r: EvalLineRow) => (r.role === 'TEAM_LEAD' ? '팀장' : '팀원');
+
 function Row({ r }: { r: EvalLineRow }) {
   return (
     <tr className={cn(r.warnings.length > 0 && 'bg-amber-50/50')}>
@@ -127,7 +129,7 @@ function Row({ r }: { r: EvalLineRow }) {
       </td>
       <td className="px-3 py-2">
         <span className="font-medium text-gray-900">{r.name}</span>
-        <span className="ml-1.5 text-xs text-gray-400">{r.role === 'TEAM_LEAD' ? '팀장' : '팀원'}{r.position ? ` · ${r.position}` : ''}</span>
+        <span className="ml-1.5 text-xs text-gray-400">{roleLabel(r)}{r.position && r.position !== roleLabel(r) ? ` · ${r.position}` : ''}</span>
       </td>
       <td className="px-3 py-2 text-gray-700">
         {r.opinions.length === 0 ? <span className="text-gray-300">-</span> : r.opinions.map(o => (
