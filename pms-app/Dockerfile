@@ -26,16 +26,20 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 # standalone 서버 파일 복사
-COPY --from=builder /app/.next/standalone ./
+COPY --from=builder --chown=node:node /app/.next/standalone ./
 # 정적 자산 복사 (.next/static → .next/static)
-COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 # public 폴더 복사
-COPY --from=builder /app/public ./public
+COPY --from=builder --chown=node:node /app/public ./public
 
 # Cloud Run은 PORT 환경변수로 포트를 주입함 (기본값 8080)
 ENV PORT=8080
 ENV HOSTNAME=0.0.0.0
 
 EXPOSE 8080
+
+# root 가 아닌 일반 사용자로 실행(컨테이너 탈취 시 피해 범위 축소). 캐시 폴더는 쓰기 가능하게 둔다.
+RUN mkdir -p .next/cache && chown -R node:node .next
+USER node
 
 CMD ["node", "server.js"]
