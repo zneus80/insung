@@ -321,6 +321,13 @@ const navItems: NavItem[] = [
     group: '인사평가 설정',
   },
   {
+    label: '평가 라인 조회',
+    href: '/admin/eval-line',
+    icon: <Users className="h-5 w-5" />,
+    requireHrAdmin: true,
+    group: '인사평가 설정',
+  },
+  {
     label: '평가이력 관리',
     href: '/admin/evaluation-history',
     icon: <BarChart3 className="h-5 w-5" />,
