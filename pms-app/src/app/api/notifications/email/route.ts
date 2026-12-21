@@ -82,10 +82,13 @@ export async function POST(req: NextRequest) {
 
     const db = getFirestore(app);
 
+    // 호출자는 직원 정보가 있는 활성 사용자여야 한다(로그인 계정만 만든 외부인·비활성 사용자의 메일 발송 차단)
+    const callerSnap = await db.collection('users').doc(caller.uid).get();
+    const c = callerSnap.data();
+    if (!c || c.isActive === false) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
+
     // 초대 메일은 HR관리자·HR마스터·CEO 만 발송 가능
     if (isInvite) {
-      const callerSnap = await db.collection('users').doc(caller.uid).get();
-      const c = callerSnap.data();
       const allowed = !!c && (c.isHrAdmin === true || c.isHrMaster === true || c.role === 'CEO');
       if (!allowed) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
     }

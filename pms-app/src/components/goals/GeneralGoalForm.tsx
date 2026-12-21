@@ -86,7 +86,10 @@ export default function GeneralGoalForm({ open, onClose, onSave, editGoal }: Gen
       if (isEdit) {
         await updateGoal(editGoal.id, {
           ...payload,
-          status: isOther ? 'APPROVED' : editGoal.status === 'DRAFT' && !isDraft ? 'PENDING_APPROVAL' : editGoal.status,
+          // 기타업무(결재 없음)였던 것을 주요업무로 바꾸면 결재를 타야 한다 — 승인 상태를 그대로 두지 않는다(규칙에서도 차단).
+          status: isOther ? 'APPROVED'
+            : editGoal.generalType === 'OTHER' ? 'PENDING_APPROVAL'
+            : editGoal.status === 'DRAFT' && !isDraft ? 'PENDING_APPROVAL' : editGoal.status,
         });
       } else {
         await createGoal({

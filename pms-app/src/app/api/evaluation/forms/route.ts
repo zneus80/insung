@@ -68,7 +68,7 @@ export async function POST(req: NextRequest) {
 
     const userSnap = await db.collection('users').doc(uid).get();
     const userData = userSnap.data();
-    if (!userData) return NextResponse.json({ error: 'user not found' }, { status: 403 });
+    if (!userData || userData.isActive === false) return NextResponse.json({ error: 'user not found' }, { status: 403 });
     const role: string = userData.role ?? 'MEMBER';
     const orgId: string | undefined = userData.organizationId ?? undefined;
     const allAccess = userData.isHrAdmin === true || userData.isHrMaster === true || role === 'HR_ADMIN' || role === 'CEO';

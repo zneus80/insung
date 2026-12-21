@@ -38,6 +38,8 @@ export async function requireHr(req: Request, opts: { master?: boolean } = {}): 
 
   const snap = await getFirestore(adminApp()).collection('users').doc(uid).get();
   const u = snap.data();
+  // 직원 정보가 없거나 비활성화된 계정은 HR 권한이 남아 있어도 통과시키지 않는다
+  if (!u || u.isActive === false) return { ok: false, status: 403, error: 'forbidden: inactive user' };
   const isHrAdmin = u?.isHrAdmin === true || u?.isHrMaster === true || u?.role === 'HR_ADMIN';
   const isHrMaster = u?.isHrMaster === true;
 
