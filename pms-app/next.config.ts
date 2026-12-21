@@ -13,9 +13,8 @@ const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID || resolveBuildId();
 
 /**
  * CSP 본문. allowEval=false 면 script-src 에서 'unsafe-eval' 을 뺀다.
- * 강화는 두 단계로 진행한다(잘못되면 전 직원 화면이 깨지므로):
- *  1단계(현재) — 기존 정책은 그대로 적용하고, 강화된 정책은 Report-Only 로만 내보내 위반 여부를 브라우저 콘솔로 확인
- *  2단계 — 위반이 없음을 확인한 뒤 강화된 정책을 실제 적용
+ * 2026-12: Report-Only 로 먼저 내보내 주요 화면에서 위반이 없음을 확인한 뒤 운영에서 'unsafe-eval' 을 제거했다.
+ *   (빌드된 브라우저 번들에 eval/new Function 사용 없음 확인)
  */
 function buildCsp(allowEval: boolean): string {
   return [
@@ -52,8 +51,8 @@ const securityHeaders = [
   { key: 'X-Content-Type-Options',     value: 'nosniff' },
   { key: 'Referrer-Policy',            value: 'strict-origin-when-cross-origin' },
   { key: 'Permissions-Policy',         value: 'camera=(), microphone=(), geolocation=(), interest-cohort=()' },
-  { key: 'Content-Security-Policy', value: buildCsp(true) },
-  { key: 'Content-Security-Policy-Report-Only', value: buildCsp(false) },
+  // 2단계 — 'unsafe-eval' 제거 정책을 실제 적용. 개발 서버(next dev)는 eval 이 필요하므로 개발 모드에서만 허용.
+  { key: 'Content-Security-Policy', value: buildCsp(process.env.NODE_ENV !== 'production') },
 ];
 
 const nextConfig: NextConfig = {
