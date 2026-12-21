@@ -7,6 +7,7 @@ import { useActiveYear } from '@/contexts/ActiveYearContext';
 import {
   getGoalsByOrganization,
   getGoalsByOrganizations,
+  fillSelfEvalGoalsOutsideScope,
   getSelfEvaluationsByUsers,
   getMentoringFormsByUsers,
   upsertIndividualEvaluation,
@@ -311,6 +312,8 @@ function TeamLeadEvalView() {
 
       const seMap: Record<string, SelfEvaluation> = {};
       seList.forEach(se => { seMap[se.userId] = se; });
+      // 평가 대상자가 다른 부문 산하 팀 명의로 등록한 목표(겸직 팀장 등)도 자기평가 표시·총점에 포함되게 보충
+      fillSelfEvalGoalsOutsideScope(gMap, seList, year).then(m => { if (m !== gMap) setGoalsByMember(m); }).catch(() => {});
       setSelfEvals(seMap);
 
       const mfMap: Record<string, MentoringForm> = {};

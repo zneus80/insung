@@ -701,6 +701,39 @@ function mapGoalDoc(d: any): Goal {
   } as Goal;
 }
 
+/**
+ * 평가 화면용 — 평가 대상자의 자기평가에 들어 있는 목표 중, 평가자 조직 범위 밖 조직으로 등록돼
+ * 목록에서 빠진 것을 보충한다(겸직 팀장이 다른 부문 산하 팀 명의로 등록한 목표 등).
+ * 보충 대상은 '그 사람이 수행자·공동수행자인 해당 연도 목표'로만 한정 — 남의 목표는 끼어들지 않는다.
+ * 빠진 목표가 없으면 받은 map 을 그대로 돌려준다.
+ */
+export async function fillSelfEvalGoalsOutsideScope(
+  goalsByMember: Record<string, Goal[]>,
+  selfEvals: { userId: string; goalEvals?: { goalId: string }[] }[],
+  year: number,
+): Promise<Record<string, Goal[]>> {
+  const missing: { uid: string; goalId: string }[] = [];
+  for (const se of selfEvals) {
+    const have = goalsByMember[se.userId];
+    if (!have) continue;
+    const ids = new Set(have.map(g => g.id));
+    for (const e of se.goalEvals ?? []) if (e.goalId && !ids.has(e.goalId)) missing.push({ uid: se.userId, goalId: e.goalId });
+  }
+  if (missing.length === 0) return goalsByMember;
+  const out: Record<string, Goal[]> = { ...goalsByMember };
+  const uniq = Array.from(new Set(missing.map(m => m.goalId)));
+  const docs = await Promise.all(uniq.map(id => getDoc(doc(db, COLLECTIONS.GOALS, id)).catch(() => null)));
+  const byId = new Map<string, Goal>();
+  docs.forEach(d => { if (d && d.exists()) byId.set(d.id, mapGoalDoc(d)); });
+  for (const m of missing) {
+    const g = byId.get(m.goalId);
+    if (!g || g.cycleYear !== year) continue;
+    if (g.userId !== m.uid && !(g.collaboratorIds ?? []).includes(m.uid)) continue;
+    if (!out[m.uid].some(x => x.id === g.id)) out[m.uid] = [...out[m.uid], g];
+  }
+  return out;
+}
+
 export async function getGoalsByOrganization(orgId: string, year?: number): Promise<Goal[]> {
   // organizationId 또는 relatedOrgIds 에 포함된 목표를 합쳐 반환 (공동 수행자 소속 조직 포함)
   const orgConstraints: QueryConstraint[] = [where('organizationId', '==', orgId)];

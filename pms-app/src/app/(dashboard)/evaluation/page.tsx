@@ -8,6 +8,7 @@ import {
   getActiveCycle,
   getGoalsByUser,
   getGoalsByOrganizations,
+  fillSelfEvalGoalsOutsideScope,
   getSelfEvaluation,
   getSelfEvaluationsByUsers,
   getMentoringFormsByUsers,
@@ -267,7 +268,8 @@ function ExecutiveEvalView() {
           if (gbMap[uid] && !gbMap[uid].some(x => x.id === g.id)) gbMap[uid].push(g);
         }
       });
-      setGoalsByMember(gbMap);
+      // 평가 대상자가 다른 부문 산하 팀 명의로 등록한 목표(겸직 팀장 등)도 자기평가 표시·총점에 포함되게 보충
+      setGoalsByMember(await fillSelfEvalGoalsOutsideScope(gbMap, seList, year).catch(() => gbMap));
       setScopeGoals(allGoals);
       getAllOrgAnnualGoals(year).then(setAnnualGoals).catch(() => setAnnualGoals([]));
       getAttendancesByYear(year).then(list => setAttByUser(Object.fromEntries(list.map(a => [a.userId, a])))).catch(() => setAttByUser({}));
