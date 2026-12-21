@@ -34,3 +34,11 @@ docker-compose.yml
 next-env.d.ts
 .vercel
 check-firestore.js
+
+# 비밀값·데이터 덤프 — 이름이 .env.local 로 시작하지 않는 백업본까지 모두 제외(.env.production 만 빌드에 포함)
+.env.*
+!.env.production
+backup_*.json
+_*.cjs
+check-firestore.js
+scripts/

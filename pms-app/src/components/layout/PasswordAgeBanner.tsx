@@ -17,6 +17,8 @@ export default function PasswordAgeBanner() {
   const { userProfile } = useAuth();
   const [dismissed, setDismissed] = useState(true); // hydration 회피 — 마운트 후에만 평가
   const [modalOpen, setModalOpen] = useState(false);
+  // 초기 비밀번호 상태(mustChangePassword) — 변경을 마칠 때까지 닫을 수 없는 창으로 화면 사용을 막는다.
+  const [forcedDone, setForcedDone] = useState(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -25,6 +27,10 @@ export default function PasswordAgeBanner() {
   }, []);
 
   if (!userProfile) return null;
+
+  if (userProfile.mustChangePassword === true && !forcedDone) {
+    return <PasswordChangeModal open forced onOpenChange={() => {}} onSuccess={() => { setForcedDone(true); handleDismiss(); }} />;
+  }
 
   const lastChange = userProfile.passwordChangedAt ?? userProfile.createdAt;
   if (!lastChange) return null;

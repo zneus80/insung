@@ -110,7 +110,7 @@ export async function POST(req: NextRequest) {
           '<div style="font-family:Apple SD Gothic Neo,Malgun Gothic,sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e5e7eb;border-radius:12px">',
           `<h2 style="font-size:16px;color:#111827;margin:0 0 12px">${escapeHtml(recipientName ?? '')}님, INSUNG PMS에 초대되었습니다</h2>`,
           '<p style="font-size:14px;color:#374151;line-height:1.6;margin:0 0 20px">아래 버튼을 눌러 비밀번호를 설정하고 계정을 활성화해 주세요.<br/>초대 링크는 <b>7일간</b> 유효합니다.</p>',
-          `<a href="${inviteUrl}" style="display:inline-block;background:#2563eb;color:#fff;font-size:13px;font-weight:600;padding:10px 18px;border-radius:8px;text-decoration:none">계정 설정하기</a>`,
+          `<a href="${escapeHtml(String(inviteUrl))}" style="display:inline-block;background:#2563eb;color:#fff;font-size:13px;font-weight:600;padding:10px 18px;border-radius:8px;text-decoration:none">계정 설정하기</a>`,
           '<p style="font-size:11px;color:#9ca3af;margin:20px 0 0">본 메일은 INSUNG PMS 시스템에서 자동 발송된 <b>발신전용</b> 메일입니다. 회신은 처리되지 않습니다.</p>',
           '</div>',
         ].join(''),
@@ -124,7 +124,10 @@ export async function POST(req: NextRequest) {
     }
 
     // 4) 발송
-    const url = link ? `${APP_URL}${link.startsWith('/') ? link : `/${link}`}` : APP_URL;
+    // 링크는 앱 내부 경로만 허용(영문·숫자·일부 기호) — 따옴표·꺾쇠로 메일 본문에 임의 HTML·외부 주소를 심는 것을 차단.
+    const rawLink = typeof link === 'string' ? (link.startsWith('/') ? link : `/${link}`) : '';
+    const safeLink = /^\/[A-Za-z0-9_\-./?=&%#]*$/.test(rawLink) && !rawLink.startsWith('//') ? rawLink : '';
+    const url = escapeHtml(`${APP_URL}${safeLink}`);
     await transporter().sendMail({
       from: `"INSUNG PMS 알림 (발신전용)" <${process.env.GMAIL_USER}>`,
       to: email,

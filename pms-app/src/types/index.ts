@@ -64,6 +64,8 @@ export interface User {
   // 비밀번호 최종 변경 시각 — 90일 경과 시 변경 권장 배너 노출 (강제 X).
   // 값이 없으면 createdAt 으로 대체.
   passwordChangedAt?: Date;
+  /** 초기 비밀번호 상태 — 서버(비밀번호 초기화·직접 등록)가 true 로 표시. 로그인하면 비밀번호를 바꿀 때까지 화면 사용이 막힌다. */
+  mustChangePassword?: boolean;
   /** 중복로그인 방지 — 마지막 로그인 세션 ID. 다른 기기에서 로그인하면 갱신되어 이전 기기는 자동 로그아웃. */
   activeSessionId?: string;
   /** 알림 이메일 수신 여부 — 본인이 헤더 메뉴에서 on/off. 기본 false(비활성). (v0.9.3) */

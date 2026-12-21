@@ -1993,16 +1993,23 @@ export async function upsertDivisionGradeQuota(
   });
 }
 
+// 배분표 문서에는 조직등급(orgGrade)이 들어 있으므로 서버 프록시 경유(규칙상 직접 읽기는 HR·CEO 만).
+//  HR·CEO 는 전체, 팀장·임원은 본인 소속 체인·책임 조직의 배분표만, 팀원은 빈 배열을 받는다.
 export async function getAllDivisionGradeQuotas(cycleYear: number): Promise<DivisionGradeQuota[]> {
-  const snap = await getDocs(query(
-    collection(db, COLLECTIONS.DIVISION_GRADE_QUOTAS),
-    where('cycleYear', '==', cycleYear)
-  ));
-  return snap.docs.map(d => ({
-    ...d.data(),
-    id: d.id,
-    updatedAt: fromTimestamp(d.data().updatedAt) ?? new Date(),
-    confirmedAt: fromTimestamp(d.data().confirmedAt),
+  const fbUser = auth.currentUser;
+  if (!fbUser) throw new Error('로그인이 필요합니다.');
+  const idToken = await fbUser.getIdToken();
+  const res = await fetch('/api/evaluation/org-grade', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ year: cycleYear, kind: 'quotas' }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error ?? '등급 쿼터 조회 실패');
+  return ((data.quotas ?? []) as any[]).map(q => ({
+    ...q,
+    updatedAt: q.updatedAt ? new Date(q.updatedAt) : new Date(),
+    confirmedAt: q.confirmedAt ? new Date(q.confirmedAt) : undefined,
   } as DivisionGradeQuota));
 }
 

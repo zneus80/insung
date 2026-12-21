@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
-import { auth } from '@/lib/firebase';
+import { signOut } from '@/lib/auth';
 import { updateUser } from '@/lib/firestore';
 import { useAuth } from '@/contexts/AuthContext';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
@@ -16,6 +16,8 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** 변경 성공 시 호출 (배너 닫기 등) */
   onSuccess?: () => void;
+  /** 강제 변경(초기 비밀번호 상태) — 닫기·취소 불가, 로그아웃만 가능 */
+  forced?: boolean;
 }
 
 /**
@@ -23,7 +25,7 @@ interface Props {
  * - 재인증(현재 비밀번호) → updatePassword → users.passwordChangedAt 갱신
  * - 정책: 최소 8자 + 소문자 + 숫자 (Firebase 비밀번호 정책과 일치)
  */
-export default function PasswordChangeModal({ open, onOpenChange, onSuccess }: Props) {
+export default function PasswordChangeModal({ open, onOpenChange, onSuccess, forced = false }: Props) {
   const { userProfile, firebaseUser } = useAuth();
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -60,7 +62,7 @@ export default function PasswordChangeModal({ open, onOpenChange, onSuccess }: P
       const cred = EmailAuthProvider.credential(firebaseUser.email, current);
       await reauthenticateWithCredential(firebaseUser, cred);
       await updatePassword(firebaseUser, next);
-      await updateUser(userProfile.id, { passwordChangedAt: new Date() });
+      await updateUser(userProfile.id, { passwordChangedAt: new Date(), mustChangePassword: false });
 
       // 다른 디바이스 세션 강제 로그아웃 — 현재 세션은 즉시 새 idToken 발급으로 유지
       try {
@@ -94,18 +96,22 @@ export default function PasswordChangeModal({ open, onOpenChange, onSuccess }: P
   }
 
   return (
-    <Dialog open={open} onOpenChange={(v) => { if (!v) reset(); onOpenChange(v); }}>
-      <DialogContent className="max-w-md">
+    <Dialog open={open} onOpenChange={(v) => { if (forced && !v) return; if (!v) reset(); onOpenChange(v); }}>
+      <DialogContent
+        className="max-w-md"
+        showCloseButton={!forced}
+      >
         <DialogHeader>
-          <DialogTitle>비밀번호 변경</DialogTitle>
+          <DialogTitle>{forced ? '비밀번호를 변경해 주세요' : '비밀번호 변경'}</DialogTitle>
           <DialogDescription>
+            {forced && '초기 비밀번호로 로그인하셨습니다. 계속 사용하려면 본인만 아는 새 비밀번호로 바꿔야 합니다. '}
             최소 8자 이상, 소문자와 숫자를 포함해야 합니다.
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <Label>현재 비밀번호</Label>
+            <Label>{forced ? '현재(초기) 비밀번호' : '현재 비밀번호'}</Label>
             <Input
               type="password"
               value={current}
@@ -136,9 +142,15 @@ export default function PasswordChangeModal({ open, onOpenChange, onSuccess }: P
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
-              취소
-            </Button>
+            {forced ? (
+              <Button type="button" variant="outline" onClick={() => { signOut().catch(() => {}); }} disabled={submitting}>
+                로그아웃
+              </Button>
+            ) : (
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
+                취소
+              </Button>
+            )}
             <Button type="submit" disabled={submitting}>
               {submitting ? '변경 중...' : '변경하기'}
             </Button>

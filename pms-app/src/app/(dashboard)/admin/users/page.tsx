@@ -17,19 +17,15 @@ import ReauthModal from '@/components/auth/ReauthModal';
 import { Plus, Pencil, UserX, Download, Upload, AlertCircle, Trash2, Mail, Copy, Check, UserCheck, KeyRound, ChevronUp, ChevronDown, ChevronsUpDown, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { User, Organization, UserRole } from '@/types';
-import { initializeApp, deleteApp } from 'firebase/app';
-import { getAuth, connectAuthEmulator, createUserWithEmailAndPassword } from 'firebase/auth';
-import { firebaseConfig, auth } from '@/lib/firebase';
+import { auth } from '@/lib/firebase';
 
 /** 특권 admin API 호출용 — Firebase ID 토큰 Authorization 헤더 */
 async function adminAuthHeaders(): Promise<Record<string, string>> {
   const t = await auth.currentUser?.getIdToken();
   return t ? { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } : { 'Content-Type': 'application/json' };
 }
-import { isEmulator } from '@/lib/auth';
 import * as XLSX from 'xlsx';
 
-const TEMP_PASSWORD = 'Insung@1234!';
 
 const ROLES: { value: UserRole; label: string }[] = [
   { value: 'MEMBER',    label: '팀원' },
@@ -473,56 +469,30 @@ function UsersContent() {
 
   async function handleDirectRegister(user: User) {
     setSaving(true);
-    // 현재 HR 관리자 세션을 유지하기 위해 세컨더리 앱으로 신규 계정 생성
-    const secondaryAppName = `secondary-${Date.now()}`;
-    const secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
-    const secondaryAuth = getAuth(secondaryApp);
+    // 로그인 계정 생성·연결은 서버(/api/admin/link-auth)가 처리한다.
+    //  · 초기 비밀번호 값을 화면 코드에 두지 않기 위함(브라우저 번들에 들어가면 로그인 없이 읽힘)
+    //  · 서버가 첫 로그인 시 비밀번호 변경(mustChangePassword)을 함께 표시
     try {
-      if (isEmulator) {
-        const host = process.env.NEXT_PUBLIC_EMULATOR_HOST ?? 'localhost';
-        connectAuthEmulator(secondaryAuth, `http://${host}:9099`, { disableWarnings: true });
-      }
-      const cred = await createUserWithEmailAndPassword(secondaryAuth, user.email, TEMP_PASSWORD);
-      // 기존 placeholder 문서(random UUID) 삭제 후 Firebase Auth UID로 재생성
-      // (메인 auth는 HR 관리자로 유지되므로 Firestore 권한 정상)
-      await createUser(cred.user.uid, {
-        email: user.email, name: user.name, role: user.role,
-        organizationId: user.organizationId, position: user.position ?? '',
-        isHrAdmin: user.isHrAdmin,
-        isActive: true,
-        wasActivated: true,
+      const res = await fetch('/api/admin/link-auth', {
+        method: 'POST',
+        headers: await adminAuthHeaders(),
+        body: JSON.stringify({ placeholderId: user.id, email: user.email }),
       });
-      if (user.id !== cred.user.uid) await deleteUser(user.id);
-      setDirectResult({ name: user.name, email: user.email, password: TEMP_PASSWORD });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || '등록 실패');
+      setDirectResult({ name: user.name, email: user.email, password: json.password ?? '' });
+      if (json.linkedExisting) toast.success('기존 로그인 계정과 연결했습니다. 임시 비밀번호로 로그인하세요.');
       await load();
     } catch (e: any) {
-      // 이미 Firebase Auth 에 같은 이메일 계정이 있는 경우: 기존 Auth 계정과 placeholder 연결
-      if (e?.code === 'auth/email-already-in-use') {
-        try {
-          const res = await fetch('/api/admin/link-auth', {
-            method: 'POST',
-            headers: await adminAuthHeaders(),
-            body: JSON.stringify({ placeholderId: user.id, email: user.email, resetPassword: true }),
-          });
-          const json = await res.json();
-          if (!res.ok) throw new Error(json.error || '연결 실패');
-          setDirectResult({ name: user.name, email: user.email, password: json.password ?? TEMP_PASSWORD });
-          toast.success('기존 Firebase 계정과 연결했습니다. 임시 비밀번호로 로그인하세요.');
-          await load();
-        } catch (le: any) {
-          toast.error(`기존 계정 연결 실패: ${le?.message}`);
-        }
-      } else {
-        toast.error(`직접 등록 실패: ${e?.code ?? e?.message}`);
-      }
+      toast.error(`직접 등록 실패: ${e?.message ?? e}`);
     } finally {
-      await deleteApp(secondaryApp);
       setSaving(false);
     }
   }
 
   async function handleResetPassword(user: User) {
-    if (!confirm(`${user.name}님의 비밀번호를 초기화하시겠습니까?\n초기 비밀번호: 1q2w3e4r!`)) return;
+    if (!confirm(`${user.name}님의 비밀번호를 공통 초기 비밀번호로 초기화하시겠습니까?
+초기화 후 첫 로그인 때 본인이 새 비밀번호로 바꿔야 합니다.`)) return;
     // 본인 재인증 후 실행 (D-2)
     pendingReauthAction.current = async () => {
       setSaving(true);
@@ -532,8 +502,9 @@ function UsersContent() {
           headers: await adminAuthHeaders(),
           body: JSON.stringify({ uid: user.id }),
         });
-        if (!res.ok) throw new Error((await res.json()).error);
-        toast.success(`${user.name}님의 비밀번호가 초기화되었습니다. (1q2w3e4r!)`);
+        const resetJson = await res.json();
+        if (!res.ok) throw new Error(resetJson.error);
+        toast.success(`${user.name}님의 비밀번호가 초기화되었습니다. (${resetJson.password ?? '공통 초기 비밀번호'}) 첫 로그인 때 변경하게 됩니다.`, { duration: 10000 });
         if (userProfile) {
           createAuditLog({
             action: 'PASSWORD_RESET',

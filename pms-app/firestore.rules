@@ -74,7 +74,10 @@ service cloud.firestore {
       ) || (
         isOwner(uid) &&
         request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['activeSessionId', 'updatedAt', 'passwordChangedAt', 'emailNotificationsEnabled'])
+          .hasOnly(['activeSessionId', 'updatedAt', 'passwordChangedAt', 'emailNotificationsEnabled', 'mustChangePassword']) &&
+        // 초기 비밀번호 표시는 본인이 '해제'만 가능(비밀번호 변경 완료 시). 켜는 것은 서버만.
+        (request.resource.data.get('mustChangePassword', false) == resource.data.get('mustChangePassword', false)
+          || request.resource.data.get('mustChangePassword', false) == false)
       );
       allow delete: if isUserManager();
     }
@@ -285,14 +288,40 @@ service cloud.firestore {
           && resource.data.get('status', 'NOT_STARTED') in ['NOT_STARTED', 'SELF_SUBMITTED']
           && request.resource.data.status == 'SELF_SUBMITTED';
       }
+      //  · 평가자 범위(2026-12 추가): 팀장·임원은 '자기 조직 체인' 사람의 평가만 쓸 수 있다.
+      //    (기존에는 다른 부문 사람·이미 확정된 평가에도 쓸 수 있었음 — 등급 위조 차단)
+      //    체인 = 평가 문서의 조직이 내 소속과 같거나, 그 조직 또는 상위 3단계 조직이 내 소속이거나 내가 책임자인 경우.
+      //    평가 문서의 조직은 한 번 정해지면 평가자가 바꿀 수 없다(남의 평가를 내 조직으로 끌어오는 우회 차단).
+      function evalOrgInChain(orgId) {
+        return orgId != null && (
+          orgId == userOrg() || isOrgLeader(orgId)
+          || orgParentId(orgId) == userOrg() || isOrgLeader(orgParentId(orgId))
+          || orgParentId(orgParentId(orgId)) == userOrg() || isOrgLeader(orgParentId(orgParentId(orgId)))
+          || isOrgLeader(orgParentId(orgParentId(orgParentId(orgId))))
+        );
+      }
+      function evaluatorCreateOk() {
+        return (isLead() || isExec())
+          && request.resource.data.userId != request.auth.uid
+          && evalOrgInChain(request.resource.data.get('organizationId', null));
+      }
+      function evaluatorUpdateOk() {
+        let oldOrg = resource.data.get('organizationId', null);
+        let newOrg = request.resource.data.get('organizationId', null);
+        return (isLead() || isExec())
+          && resource.data.userId != request.auth.uid
+          && request.resource.data.userId == resource.data.userId
+          && (oldOrg == null || newOrg == oldOrg)
+          && evalOrgInChain(oldOrg == null ? newOrg : oldOrg);
+      }
       allow create: if isAuthenticated() && (
         isCeo() || isHrAdmin() || isHrMaster() ||
-        ((isLead() || isExec()) && request.resource.data.userId != request.auth.uid) ||
+        evaluatorCreateOk() ||
         evalSelfCreateOk()
       );
       allow update: if isAuthenticated() && (
         isCeo() || isHrAdmin() || isHrMaster() ||
-        ((isLead() || isExec()) && resource.data.userId != request.auth.uid && request.resource.data.userId == resource.data.userId) ||
+        evaluatorUpdateOk() ||
         evalSelfUpdateOk()
       );
       allow delete: if isCeo() || isHrAdmin() || isHrMaster();
@@ -360,8 +389,10 @@ service cloud.firestore {
     }
 
     // 부문/공장별 개인 등급 쿼터
+    //  ⚠️ 문서에 조직등급(orgGrade)이 들어 있어 직접 읽기는 HR·CEO 만(§6-1 — 공개 전 조직등급 노출 차단).
+    //     팀장·임원의 배분표 참고는 /api/evaluation/org-grade(kind=quotas) 경유(본인 체인·책임 조직만).
     match /divisionGradeQuotas/{id} {
-      allow read: if isAuthenticated();
+      allow read: if isHrAdmin() || isHrMaster() || isCeo();
       allow write: if isHrAdmin() || isCeo();
     }
 
@@ -371,9 +402,11 @@ service cloud.firestore {
       // 목록 조회(list)를 열어두면 누구나 전체 초대 토큰·이메일을 긁어가 남의 초대로 가입할 수 있으므로 HR 만 허용.
       allow get: if true;
       allow list: if isHrAdmin() || isHrMaster() || isCeo();
-      allow create: if isHrAdmin() || isCeo();
+      // 최고관리자(CEO) 역할 초대장은 HR 마스터·CEO 만 — 서버가 초대장의 역할을 그대로 부여하므로,
+      //   HR 관리자가 CEO 초대장을 만들어 스스로 수락하는 권한 상승 경로를 차단.
+      allow create: if isTopAdmin() || (isHrAdmin() && request.resource.data.get('role', '') != 'CEO');
       // 수락 마무리(usedAt/userId 갱신)는 서버 Admin(/api/invite/finalize)에서 처리 → 클라이언트 update 차단
-      allow update: if isHrAdmin() || isCeo();
+      allow update: if isTopAdmin() || (isHrAdmin() && request.resource.data.get('role', '') != 'CEO');
     }
 
     // 알림

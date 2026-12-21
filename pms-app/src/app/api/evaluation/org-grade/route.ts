@@ -48,6 +48,51 @@ export async function POST(req: NextRequest) {
     if (!me || me.isActive === false) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
     const allAccess = me.isHrAdmin === true || me.isHrMaster === true || me.role === 'HR_ADMIN' || me.role === 'CEO';
 
+    // ── 등급 쿼터(배분표) 조회 — body.kind === 'quotas' ──
+    //  배분표 문서에는 조직등급(orgGrade)이 함께 들어 있어, 직접 읽기를 열어 두면 공개 전 조직등급이 전 직원에게 새어 나간다.
+    //  · HR·CEO: 전체
+    //  · 팀장·임원(평가 작성자): 본인 소속 상위 체인 + 본인 책임 조직(그 상위 체인·산하)의 배분표만 — 평가 작성 참고용(§6-1 부수 원칙)
+    //  · 팀원: 없음
+    if (body.kind === 'quotas') {
+      const qSnap = await db.collection('divisionGradeQuotas').where('cycleYear', '==', year).get();
+      let quotas = qSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      if (!allAccess) {
+        if (me.role !== 'TEAM_LEAD' && me.role !== 'EXECUTIVE') return NextResponse.json({ quotas: [] });
+        const orgSnap = await db.collection('organizations').get();
+        const orgs = new Map(orgSnap.docs.map(d => [d.id, d.data() as any]));
+        const allowed = new Set<string>();
+        const addChain = (start: string | null | undefined) => {
+          let cur = start;
+          for (let guard = 0; cur && guard < 20 && !allowed.has(cur); guard++) {
+            allowed.add(cur);
+            cur = orgs.get(cur)?.parentId;
+          }
+        };
+        // 평가 단위(배분표가 달리는 조직)는 책임 조직의 '산하'일 수도 있으므로 산하 조직도 포함
+        const addDescendants = (rootId: string) => {
+          const stack = [rootId];
+          const seen = new Set<string>();
+          while (stack.length) {
+            const cur = stack.pop()!;
+            if (seen.has(cur)) continue;
+            seen.add(cur); allowed.add(cur);
+            orgs.forEach((o, id) => { if (o.parentId === cur) stack.push(id); });
+          }
+        };
+        const ledIds: string[] = [];
+        orgs.forEach((o, id) => { if (o.leaderId === uid) ledIds.push(id); });
+        addChain(me.organizationId);
+        ledIds.forEach(id => addChain(id));
+        ledIds.forEach(id => addDescendants(id));
+        // 차순위 임원(책임자가 아닌 임원) — 소속 조직 산하의 평가 단위
+        if (me.role === 'EXECUTIVE' && me.organizationId) addDescendants(me.organizationId);
+        quotas = quotas.filter(q => allowed.has(q.organizationId));
+      }
+      return NextResponse.json({
+        quotas: quotas.map(q => ({ ...q, updatedAt: iso(q.updatedAt), confirmedAt: iso(q.confirmedAt) })),
+      });
+    }
+
     const snap = await db.collection('orgEvaluations').where('cycleYear', '==', year).get();
     let docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
 
