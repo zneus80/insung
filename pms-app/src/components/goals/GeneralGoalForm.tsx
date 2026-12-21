@@ -3,7 +3,10 @@
 import { useEffect, useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
-import { createGoal, updateGoal } from '@/lib/firestore';
+import { Timestamp } from 'firebase/firestore';
+import { createGoal, updateGoal, addGoalHistory, getOrganizations, getAllUsers } from '@/lib/firestore';
+import { notifyNextApprover } from '@/lib/goal-notifications';
+import { clearedApprovalFields, snapshotApprovalFields } from '@/lib/goal-approval-reset';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -84,13 +87,66 @@ export default function GeneralGoalForm({ open, onClose, onSave, editGoal }: Gen
       };
 
       if (isEdit) {
+        // 승인된 주요업무를 고치면 다시 결재를 탄다(수정 요청) — 승인 상태 그대로 내용만 바뀌지 않게 한다(규칙에서도 차단).
+        //  · 요청 전 내용은 modifySnapshot 에 보관 → 회수·반려 시 원복 (핵심목표 수정 요청과 같은 방식)
+        //  · 결재가 없는 기타업무는 지금처럼 바로 반영
+        const wasApproved = ['APPROVED', 'IN_PROGRESS'].includes(editGoal.status);
+        const wasOther = editGoal.generalType === 'OTHER';
+        const contentChanged = payload.title !== editGoal.title
+          || payload.description !== (editGoal.description ?? '')
+          || payload.dueDate.toDateString() !== new Date(editGoal.dueDate).toDateString()
+          || payload.requestPromotion !== !!editGoal.requestPromotion;
+        if (wasApproved && !isOther && !wasOther) {
+          if (!contentChanged) { onClose(); return; }
+          // 진행률은 건드리지 않는다. 과제업무 반영요청을 바꾸지 않았으면 그 처리 결과(promotionStatus)도 그대로 둔다.
+          const { progress: _keepProgress, promotionStatus: newPromotion, ...rest } = payload;
+          void _keepProgress;
+          const content = payload.requestPromotion !== !!editGoal.requestPromotion
+            ? { ...rest, promotionStatus: newPromotion } : rest;
+          await updateGoal(editGoal.id, {
+            ...content,
+            status: 'PENDING_APPROVAL',
+            modifyRequestedBy: userProfile.id,
+            modifySnapshot: {
+              title: editGoal.title,
+              description: editGoal.description ?? '',
+              dueDate: Timestamp.fromDate(new Date(editGoal.dueDate)),
+              isConfidential: !!editGoal.isConfidential,
+              weight: editGoal.weight ?? null,
+              kpis: editGoal.kpis ?? [],
+              collaboratorIds: editGoal.collaboratorIds ?? [],
+              relatedOrgIds: editGoal.relatedOrgIds ?? [],
+              approval: snapshotApprovalFields(editGoal),
+            },
+            ...clearedApprovalFields(),
+          } as unknown as Partial<Goal>);
+          await addGoalHistory({
+            goalId: editGoal.id, changedBy: userProfile.id, changeType: 'UPDATED',
+            previousStatus: editGoal.status, newStatus: 'PENDING_APPROVAL',
+            comment: '수정 후 재상신',
+          }).catch(() => {});
+          // 다음 결재자 알림(실패해도 저장은 유지)
+          try {
+            const [orgs, allUsers] = await Promise.all([getOrganizations(), getAllUsers()]);
+            await notifyNextApprover({
+              goal: { ...editGoal, title: payload.title, status: 'PENDING_APPROVAL',
+                leadApprovedBy: undefined, hqApprovedBy: undefined, approvedBy: undefined, topApprovedBy: undefined } as Goal,
+              allOrgs: orgs, allUsers,
+              fromUserId: userProfile.id, fromUserName: userProfile.name, action: 'SUBMIT',
+            });
+          } catch { /* 알림 실패 무시 */ }
+          onSave();
+          onClose();
+          return;
+        }
         await updateGoal(editGoal.id, {
           ...payload,
           // 기타업무(결재 없음)였던 것을 주요업무로 바꾸면 결재를 타야 한다 — 승인 상태를 그대로 두지 않는다(규칙에서도 차단).
           status: isOther ? 'APPROVED'
-            : editGoal.generalType === 'OTHER' ? 'PENDING_APPROVAL'
+            : wasOther ? 'PENDING_APPROVAL'
             : editGoal.status === 'DRAFT' && !isDraft ? 'PENDING_APPROVAL' : editGoal.status,
-        });
+          ...(wasOther && !isOther ? clearedApprovalFields() : {}),
+        } as unknown as Partial<Goal>);
       } else {
         await createGoal({
           ...payload,

@@ -203,9 +203,52 @@ service cloud.firestore {
           // 결재가 필요 없는 기타업무로 낮추는 것은 허용
           || (gNew().get('goalType', '') == 'GENERAL' && gNew().get('generalType', '') == 'OTHER');
       }
+      // ── 승인된 목표의 내용 보호 (2026-12) ──
+      //  승인(또는 결재 진행) 중인 목표의 제목·내용·기한·KPI·가중치·공동수행자 등은 소유자가 그대로 고칠 수 없다.
+      //  고치려면 '수정 요청'으로 다시 결재를 타야 한다(승인 요청 상태로 전환 + 이전 승인 기록 초기화).
+      //  예외: 임시저장·반려 상태, 결재가 없는 기타업무, 수정 요청 회수(요청 전 내용으로 원복).
+      function goalContentChanged() {
+        return gNew().diff(gOld()).affectedKeys().hasAny([
+          'title', 'description', 'dueDate', 'kpis', 'weight', 'weights', 'collaboratorIds', 'isConfidential',
+          'taskCategory', 'linkedOrgGoalId', 'linkedOrgGoalTitle', 'requestPromotion']);
+      }
+      function isGeneralOther(g) {
+        return g.get('goalType', '') == 'GENERAL' && g.get('generalType', '') == 'OTHER';
+      }
+      function approvalsCleared() {
+        return !gNew().keys().hasAny(['leadApprovedBy', 'hqApprovedBy', 'approvedBy', 'topApprovedBy']);
+      }
+      // 수정 요청 회수 — 내용은 요청 전 스냅샷 값으로만 되돌릴 수 있다(회수하면서 다른 내용을 끼워 넣는 것 차단)
+      function modifyWithdrawContentOk() {
+        let changed = gNew().diff(gOld()).affectedKeys();
+        let snap = gOld().get('modifySnapshot', {});
+        return gOld().get('modifyRequestedBy', null) != null && gNew().get('modifyRequestedBy', null) == null
+          && snap.diff(gNew()).unchangedKeys().hasAll(
+               changed.intersection(['title', 'description', 'dueDate', 'isConfidential', 'kpis', 'collaboratorIds'].toSet()))
+          && (!changed.hasAny(['weight']) || gNew().get('weight', null) == snap.get('weight', null))
+          && !changed.hasAny(['weights', 'taskCategory', 'linkedOrgGoalId', 'linkedOrgGoalTitle', 'requestPromotion']);
+      }
+      function goalContentOk() {
+        return !goalContentChanged()
+          || gOld().status in ['DRAFT', 'REJECTED', 'ABANDONED']
+          // 결재가 없는 기타업무(기타업무로 낮추는 경우 포함)
+          || (isGeneralOther(gNew()) && gOld().get('goalType', '') == 'GENERAL')
+          // 아직 아무도 승인하지 않은 신규 상신 건(회수 포함)
+          || (gOld().status == 'PENDING_APPROVAL' && gOld().get('modifyRequestedBy', null) == null
+              && gNew().status in ['DRAFT', 'PENDING_APPROVAL'])
+          // 수정 요청 — 다시 결재를 탄다(이전 승인 기록은 비워야 함)
+          || (gNew().status == 'PENDING_APPROVAL' && approvalsCleared())
+          // 팀장이 수행자를 다른 사람으로 지정하며 본인 단계 자동 승인(기존 흐름)
+          //   (승인됨 → 팀장승인/승인 으로 '상태가 바뀌는' 소유자 전이는 ownerStatusOk 에서 이 경우만 허용된다)
+          || (gNew().status != gOld().status && gOld().status in ['APPROVED', 'IN_PROGRESS']
+              && gNew().status in ['LEAD_APPROVED', 'APPROVED'])
+          || modifyWithdrawContentOk()
+          || (gNew().status in ['LEAD_APPROVED', 'APPROVED'] && leadAssignsOther());
+      }
       function ownerUpdateOk() {
         return ownerStatusOk()
           && goalTypeOk()
+          && goalContentOk()
           // 연도를 바꿀 때는 옮겨 갈 연도도 잠금 상태가 아니어야 한다
           && (gNew().get('cycleYear', 0) == gOld().get('cycleYear', 0) || yearOpen(gNew().get('cycleYear', 0)))
           // 수행자 변경은 임시저장·반려 상태에서만(승인된 목표는 pendingOwner 로 요청 → 최종 승인 시 결재자가 이관)
