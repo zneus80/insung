@@ -1,11 +1,13 @@
 # ─────────────────────────────────────────────
 # Stage 1: Build
 # ─────────────────────────────────────────────
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
 COPY package.json package-lock.json ./
+# 엑셀 라이브러리(xlsx)는 npm 에 보안 수정본이 없어 제작사 배포본을 vendor/ 에 두고 설치한다
+COPY vendor ./vendor
 RUN npm ci
 
 COPY . .
@@ -17,7 +19,7 @@ RUN npm run build
 # ─────────────────────────────────────────────
 # Stage 2: Run (Node.js standalone server)
 # ─────────────────────────────────────────────
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 WORKDIR /app
 

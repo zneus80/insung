@@ -12,6 +12,32 @@ function resolveBuildId(): string {
 const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID || resolveBuildId();
 
 /**
+ * CSP 본문. allowEval=false 면 script-src 에서 'unsafe-eval' 을 뺀다.
+ * 강화는 두 단계로 진행한다(잘못되면 전 직원 화면이 깨지므로):
+ *  1단계(현재) — 기존 정책은 그대로 적용하고, 강화된 정책은 Report-Only 로만 내보내 위반 여부를 브라우저 콘솔로 확인
+ *  2단계 — 위반이 없음을 확인한 뒤 강화된 정책을 실제 적용
+ */
+function buildCsp(allowEval: boolean): string {
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'unsafe-inline'${allowEval ? " 'unsafe-eval'" : ''} https://apis.google.com https://www.gstatic.com https://www.googletagmanager.com https://www.google.com https://www.recaptcha.net`,
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https: https://www.gstatic.com https://lh3.googleusercontent.com",
+    // App Check (reCAPTCHA Enterprise) 토큰 발급에 필요한 도메인 포함:
+    //   - https://www.google.com — reCAPTCHA verification API
+    //   - https://www.recaptcha.net — reCAPTCHA 클라이언트
+    //   - https://content-firebaseappcheck.googleapis.com — App Check exchange (*.googleapis.com 에 포함되지만 명시)
+    "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebasestorage.googleapis.com https://firebaseinstallations.googleapis.com https://firestore.googleapis.com https://content-firebaseappcheck.googleapis.com wss://*.firebaseio.com https://www.googleapis.com https://www.google.com https://www.recaptcha.net",
+    "frame-src 'self' https://insung-pms.firebaseapp.com https://www.google.com https://www.recaptcha.net",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+}
+
+/**
  * 보안 헤더.
  * - HSTS: HTTPS 강제 (1년)
  * - X-Frame-Options: 클릭재킹 방지 (iframe 임베드 차단)
@@ -26,26 +52,8 @@ const securityHeaders = [
   { key: 'X-Content-Type-Options',     value: 'nosniff' },
   { key: 'Referrer-Policy',            value: 'strict-origin-when-cross-origin' },
   { key: 'Permissions-Policy',         value: 'camera=(), microphone=(), geolocation=(), interest-cohort=()' },
-  {
-    key: 'Content-Security-Policy',
-    value: [
-      "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://apis.google.com https://www.gstatic.com https://www.googletagmanager.com https://www.google.com https://www.recaptcha.net",
-      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-      "font-src 'self' https://fonts.gstatic.com data:",
-      "img-src 'self' data: blob: https: https://www.gstatic.com https://lh3.googleusercontent.com",
-      // App Check (reCAPTCHA Enterprise) 토큰 발급에 필요한 도메인 포함:
-      //   - https://www.google.com — reCAPTCHA verification API
-      //   - https://www.recaptcha.net — reCAPTCHA 클라이언트
-      //   - https://content-firebaseappcheck.googleapis.com — App Check exchange (*.googleapis.com 에 포함되지만 명시)
-      "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebasestorage.googleapis.com https://firebaseinstallations.googleapis.com https://firestore.googleapis.com https://content-firebaseappcheck.googleapis.com wss://*.firebaseio.com https://www.googleapis.com https://www.google.com https://www.recaptcha.net",
-      "frame-src 'self' https://insung-pms.firebaseapp.com https://www.google.com https://www.recaptcha.net",
-      "object-src 'none'",
-      "base-uri 'self'",
-      "form-action 'self'",
-      "frame-ancestors 'none'",
-    ].join('; '),
-  },
+  { key: 'Content-Security-Policy', value: buildCsp(true) },
+  { key: 'Content-Security-Policy-Report-Only', value: buildCsp(false) },
 ];
 
 const nextConfig: NextConfig = {
