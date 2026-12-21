@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
-import { signOut } from '@/lib/auth';
+import { signOut, signInWithEmail } from '@/lib/auth';
 import { updateUser } from '@/lib/firestore';
 import { useAuth } from '@/contexts/AuthContext';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
@@ -64,16 +64,17 @@ export default function PasswordChangeModal({ open, onOpenChange, onSuccess, for
       await updatePassword(firebaseUser, next);
       await updateUser(userProfile.id, { passwordChangedAt: new Date(), mustChangePassword: false });
 
-      // 다른 디바이스 세션 강제 로그아웃 — 현재 세션은 즉시 새 idToken 발급으로 유지
+      // 다른 디바이스 세션 강제 로그아웃.
+      //   세션 무효화는 '이 기기'의 세션까지 끊는다(토큰 재발급으로는 살릴 수 없음) →
+      //   방금 정한 새 비밀번호로 곧바로 다시 로그인해 이 기기는 그대로 쓰게 한다(변경 직후 로그인 화면으로 튕기지 않게).
       try {
         const idToken = await firebaseUser.getIdToken(/*forceRefresh*/ true);
         await fetch('/api/auth/revoke-sessions', {
           method: 'POST',
           headers: { Authorization: `Bearer ${idToken}` },
         });
-        // 현재 세션 토큰을 재발급해서 살리기
-        await firebaseUser.getIdToken(true);
-      } catch { /* revoke 실패해도 비번 변경 자체는 성공 */ }
+        await signInWithEmail(firebaseUser.email, next);
+      } catch { /* 실패해도 비번 변경 자체는 성공 — 최악의 경우 다시 로그인하면 된다 */ }
 
       toast.success('비밀번호가 변경되었습니다. 다른 디바이스는 자동 로그아웃됩니다.');
       reset();

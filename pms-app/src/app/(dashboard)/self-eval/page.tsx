@@ -175,7 +175,8 @@ export default function SelfEvalPage() {
   // 책임 조직이 여럿(겸임·산하 팀)이라 여러 팀 문서가 함께 나올 때만 팀 이름을 붙인다
   const multiOrgFind = useMemo(() => new Set(teamDocs.map(d => d.organizationId)).size > 1, [teamDocs]);
   // 팀장(팀장 역할 본부장·사업소장 포함)은 다른 사람이 쓴 일반업무도 본인의 주요 일반업무로 지정할 수 있다
-  const canStarOthers = userProfile?.role === 'TEAM_LEAD';
+  // (2026-12) 팀장만 → 누구나: 본인이 직접 적지 않은(다른 사람이 대신 적은) 업무도 본인의 주요 일반업무로 지정 가능
+  const canStarOthers = !!userProfile;
 
   // 팝업에서 '내 주요 일반업무' 지정/해제 — 팀 주간보고 문서에 즉시 반영. 1인당 연 5개.
   //  · 본인 작성분: 별표(important) — 주간보고 화면의 별표와 같은 것
@@ -516,7 +517,7 @@ export default function SelfEvalPage() {
                 <h3 className="text-base font-semibold text-gray-900 flex items-center gap-1.5"><Search className="h-4 w-4 text-amber-500" /> 업무 찾기</h3>
                 <p className="text-xs text-gray-400 mt-0.5">
                   {canStarOthers
-                    ? <>팀 전체 일반업무입니다. 본인 작성분은 별표(노랑), <b>팀원이 작성한 업무는 팀장 별표(남색)</b>로 지정합니다. 주간보고의 별표와 같은 값이며, 팀원 본인의 별표·개수에는 영향이 없습니다. (연 {MAX_STARS}개)</>
+                    ? <>팀 전체 일반업무입니다. 본인 작성분은 별표(노랑), <b>다른 사람이 작성한 업무는 내 별표(남색)</b>로 지정합니다. 주간보고의 별표와 같은 값이며, 작성자 본인의 별표·개수에는 영향이 없습니다. (연 {MAX_STARS}개)</>
                     : <>팀 전체 일반업무입니다. 별표(★)는 <b>본인 작성분만</b> 지정할 수 있으며, 주간보고와 자기평가에 함께 반영됩니다. (연 {MAX_STARS}개)</>}
                 </p>
               </div>
@@ -556,7 +557,7 @@ export default function SelfEvalPage() {
                             atLimit && selectable && 'opacity-50 cursor-not-allowed')}
                           title={!selectable ? '다른 작성자의 업무는 지정할 수 없습니다.'
                             : atLimit ? `별표가 이미 ${MAX_STARS}개입니다.`
-                            : (item.important ? '별표 해제' : (item.isMine ? '주요 일반업무로 지정' : '팀장 별표 — 내 주요 일반업무로 지정'))}>
+                            : (item.important ? '별표 해제' : (item.isMine ? '주요 일반업무로 지정' : '내 별표 — 내 주요 일반업무로 지정'))}>
                           <Star className={cn('h-4 w-4 shrink-0 mt-0.5',
                             item.important ? (item.isMine ? 'fill-amber-400 text-amber-500' : 'fill-indigo-400 text-indigo-500') : (selectable ? 'text-gray-300' : 'text-gray-200'))} />
                           <span className="flex-1 min-w-0">

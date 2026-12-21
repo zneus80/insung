@@ -13,6 +13,8 @@ import PrivacyPolicyModal from '@/components/auth/PrivacyPolicyModal';
 import { LOGOUT_REASON_KEY } from '@/hooks/useIdleLogout';
 import { toast } from 'sonner';
 
+const SAVED_EMAIL_KEY = 'pms:saved-login-email';
+
 export default function LoginPage() {
   const { firebaseUser, loading } = useAuth();
   const router = useRouter();
@@ -23,6 +25,14 @@ export default function LoginPage() {
   const [resetLoading, setResetLoading] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [autoLoggedOut, setAutoLoggedOut] = useState(false);
+  // 이메일 저장 — 이 브라우저에만 보관(비밀번호는 저장하지 않는다). 체크를 풀고 로그인하면 지워진다.
+  const [rememberEmail, setRememberEmail] = useState(false);
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(SAVED_EMAIL_KEY);
+      if (saved) { setEmail(saved); setRememberEmail(true); }
+    } catch { /* 무시 */ }
+  }, []);
 
   // 자동 로그아웃으로 넘어온 경우 안내 표시(한 번 읽고 지운다).
   useEffect(() => {
@@ -62,6 +72,10 @@ export default function LoginPage() {
         fbUser = await signInWithEmail(email.trim(), password.slice(0, -2)); // 실패 시 접미사 제거 후 재시도
         killSwitch = suffix;
       }
+      try {
+        if (rememberEmail) localStorage.setItem(SAVED_EMAIL_KEY, email.trim());
+        else localStorage.removeItem(SAVED_EMAIL_KEY);
+      } catch { /* 무시 */ }
       const profile = await getUser(fbUser.uid);
       if (!profile) {
         toast.error('등록되지 않은 계정입니다. HR 관리자에게 문의하세요.');
@@ -174,6 +188,15 @@ export default function LoginPage() {
               autoComplete="current-password"
             />
           </div>
+          <label className="flex items-center gap-2 text-xs text-gray-600 select-none cursor-pointer">
+            <input
+              type="checkbox"
+              checked={rememberEmail}
+              onChange={e => setRememberEmail(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-gray-300"
+            />
+            이메일 저장
+          </label>
           <Button
             type="submit"
             className="w-full"

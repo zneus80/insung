@@ -694,9 +694,6 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
 
-  // 팀장 별표 — 팀장(팀장 역할 본부장·사업소장 포함)이 다른 사람의 일반업무를 본인의 주요 일반업무로 지정
-  const { userProfile: viewerProfile } = useAuth();
-  const isLeadViewer = viewerProfile?.role === 'TEAM_LEAD';
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const carriedRef = useRef(false);
@@ -1014,15 +1011,16 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
         {(() => {
           if (!isGreen || item.goalId) return null;
           const mineLead = (item.starredBy ?? []).includes(currentUser.id);
-          const canToggle = isLeadViewer && editable && !yearLocked && (item.authorId ?? '') !== currentUser.id;
+          // (2026-12) 팀장만 → 누구나: 다른 사람이 대신 적어 준 업무도 본인의 주요 일반업무로 지정할 수 있어야 한다
+          const canToggle = editable && !yearLocked && (item.authorId ?? '') !== currentUser.id;
           if (canToggle) return (
-            <button onClick={() => toggleLeadStar(item.id)} title={mineLead ? '팀장 별표 해제' : '팀장 별표 (내 자기평가 주요 일반업무로 지정, 연 5개)'}
+            <button onClick={() => toggleLeadStar(item.id)} title={mineLead ? '내 별표 해제' : '내 별표 — 다른 사람이 작성한 업무를 내 자기평가 주요 일반업무로 지정 (연 5개)'}
               className={cn('shrink-0 mt-0.5 rounded p-0.5 transition-colors', mineLead ? 'text-indigo-500' : 'text-gray-300 hover:text-indigo-400')}>
               <Star className={cn('h-4 w-4', mineLead && 'fill-indigo-400')} />
             </button>
           );
           if ((item.starredBy?.length ?? 0) > 0) return (
-            <span title="팀장이 주요 일반업무로 지정한 업무" className="shrink-0 mt-1"><Star className="h-3.5 w-3.5 text-indigo-400 fill-indigo-300" /></span>
+            <span title="다른 사람이 본인의 주요 일반업무로 지정한 업무" className="shrink-0 mt-1"><Star className="h-3.5 w-3.5 text-indigo-400 fill-indigo-300" /></span>
           );
           return null;
         })()}
