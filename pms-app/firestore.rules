@@ -2,9 +2,16 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // 로그인한 사용자만 접근 가능
-    function isAuthenticated() {
+    // 로그인만 된 상태(직원 정보 유무 무관) — 본인 users 문서 조회 등 최소 용도
+    function isSignedIn() {
       return request.auth != null;
+    }
+    // 로그인 + '직원 정보(users 문서)가 있고 비활성화되지 않은' 사용자만 접근 가능 (2026-12 강화)
+    //  · 로그인 서비스는 가입이 열려 있으므로(관계사 인원 등록용), 계정만 만든 외부인이 자료를 읽지 못하게 한다.
+    //  · 비활성화(isActive=false)된 사용자는 화면뿐 아니라 규칙에서도 차단한다(기존에는 화면에서만 로그아웃).
+    function isAuthenticated() {
+      return request.auth != null
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isActive', true) != false;
     }
 
     // 본인 여부
@@ -13,17 +20,19 @@ service cloud.firestore {
     }
 
     // 역할 조회 (users 컬렉션에서)
+    //  비활성화된 사용자는 역할·HR 권한도 없는 것으로 본다(퇴사·차단된 관리자 계정의 권한 잔존 방지)
     function getRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+      let d = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return d.get('isActive', true) != false ? d.role : '';
     }
 
     function isHrAdmin() {
       let d = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-      return d.isHrAdmin == true || d.role == 'HR_ADMIN';
+      return d.get('isActive', true) != false && (d.get('isHrAdmin', false) == true || d.role == 'HR_ADMIN');
     }
     function isHrMaster() {
       let d = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-      return d.isHrMaster == true;
+      return d.get('isActive', true) != false && d.get('isHrMaster', false) == true;
     }
     function isCeo()     { return getRole() == 'CEO'; }
     function isExec()    { return getRole() == 'EXECUTIVE'; }
@@ -59,6 +68,8 @@ service cloud.firestore {
     function isUserManager() { return isHrAdmin() || isHrMaster() || isCeo(); }
     function isTopAdmin()    { return isHrMaster() || isCeo(); }
     match /users/{uid} {
+      // 본인 문서 단건 조회는 직원 정보가 아직 없거나 비활성이어도 허용(로그인 직후 상태 판정·초대 수락 흐름)
+      allow get: if isSignedIn() && request.auth.uid == uid;
       allow read: if isAuthenticated();
       allow create: if isUserManager() && (
         isTopAdmin() ||
@@ -156,7 +167,8 @@ service cloud.firestore {
           || (o == 'ABANDONED' && n == 'DRAFT'
               && (gOld().get('approvedBy', null) == null || gOld().get('autoAbandonedByOrgChange', false) == true))
           // 기타업무는 결재 없이 승인
-          || (n == 'APPROVED' && gOld().get('goalType', '') == 'GENERAL' && gOld().get('generalType', '') == 'OTHER')
+          || (n == 'APPROVED' && gNew().get('goalType', '') == 'GENERAL' && gNew().get('generalType', '') == 'OTHER'
+              && gOld().get('goalType', '') == 'GENERAL')
           // 팀장이 수행자를 다른 사람으로 지정하며 본인 단계 자동 승인
           || (n in ['LEAD_APPROVED', 'APPROVED'] && o in ['DRAFT', 'REJECTED', 'APPROVED', 'IN_PROGRESS'] && leadAssignsOther());
       }
@@ -182,8 +194,20 @@ service cloud.firestore {
           || gNew().get(f, null) == null
           || gOld().status in ['APPROVED', 'IN_PROGRESS'];
       }
+      // 목표 유형(핵심/일반·기타업무)은 결재를 다시 타는 상태(임시저장·승인요청)로 갈 때만 바꿀 수 있다.
+      //   (기타업무로 만들어 즉시 승인받은 뒤 핵심목표로 바꾸는 결재 우회 차단)
+      function goalTypeOk() {
+        return (gNew().get('goalType', '') == gOld().get('goalType', '')
+                && gNew().get('generalType', '') == gOld().get('generalType', ''))
+          || gNew().status in ['DRAFT', 'PENDING_APPROVAL']
+          // 결재가 필요 없는 기타업무로 낮추는 것은 허용
+          || (gNew().get('goalType', '') == 'GENERAL' && gNew().get('generalType', '') == 'OTHER');
+      }
       function ownerUpdateOk() {
         return ownerStatusOk()
+          && goalTypeOk()
+          // 연도를 바꿀 때는 옮겨 갈 연도도 잠금 상태가 아니어야 한다
+          && (gNew().get('cycleYear', 0) == gOld().get('cycleYear', 0) || yearOpen(gNew().get('cycleYear', 0)))
           // 수행자 변경은 임시저장·반려 상태에서만(승인된 목표는 pendingOwner 로 요청 → 최종 승인 시 결재자가 이관)
           && (gNew().userId == gOld().userId || gOld().status in ['DRAFT', 'REJECTED'])
           && modifyMarkOk('modifyRequestedBy') && modifyMarkOk('modifySnapshot')
@@ -226,7 +250,8 @@ service cloud.firestore {
     // 목표 이력 (읽기 전용)
     match /goalHistories/{id} {
       allow read: if isAuthenticated();
-      allow create: if isAuthenticated();
+      // 변경자(changedBy)는 본인으로만 기록 — 남의 이름으로 이력을 만드는 것 차단
+      allow create: if isAuthenticated() && request.resource.data.get('changedBy', null) == request.auth.uid;
     }
 
     // 진행상황
@@ -334,10 +359,12 @@ service cloud.firestore {
         docId.matches('^' + request.auth.uid + '_.*') ||
         isHrAdmin() || isHrMaster() || isCeo()
       );
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      // 문서 ID(userId_연도)가 본인 것일 때만 생성 — 남의 문서 ID 를 선점해 작성을 막는 것을 차단
+      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid
+        && docId.matches('^' + request.auth.uid + '_.*');
       // 본인 작성/수정 OR HR관리자(조직 이전 시 organizationId·viewableBy 갱신)
       allow update: if isAuthenticated() && (
-        resource.data.userId == request.auth.uid ||
+        (resource.data.userId == request.auth.uid && request.resource.data.userId == resource.data.userId) ||
         isHrAdmin()
       );
     }
@@ -459,7 +486,9 @@ service cloud.firestore {
         ||
         // 그 외(타 팀 팀장·임원 등 열람자): 코멘트(leadComments)만 변경 가능.
         //   기존 조건은 '업무 항목만 안 바뀌면' 통과라서 타 팀 문서의 진척률(goalProgress) 등을 고칠 수 있었음.
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leadComments', 'updatedAt'])
+        //   팀원은 자기 팀 문서(위 '같은 팀' 조건)에서만 코멘트 — 타 팀 문서의 코멘트를 고치거나 지울 수 없다.
+        ((isLead() || isExec() || isCeo() || isHrAdmin())
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leadComments', 'updatedAt']))
       );
       allow delete: if isAuthenticated() && (
         resource.data.organizationId == userOrg() ||
@@ -481,10 +510,12 @@ service cloud.firestore {
         docId.matches('^' + request.auth.uid + '_.*') ||
         isHrAdmin() || isHrMaster() || isCeo()
       );
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      // 문서 ID(userId_연도)가 본인 것일 때만 생성 — 남의 문서 ID 를 선점해 작성을 막는 것을 차단
+      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid
+        && docId.matches('^' + request.auth.uid + '_.*');
       // 본인 작성/수정 OR HR관리자(조직 이전 시 organizationId·viewableBy 갱신)
       allow update: if isAuthenticated() && (
-        resource.data.userId == request.auth.uid ||
+        (resource.data.userId == request.auth.uid && request.resource.data.userId == resource.data.userId) ||
         isHrAdmin()
       );
     }
@@ -502,10 +533,12 @@ service cloud.firestore {
         docId.matches('^' + request.auth.uid + '_.*') ||
         isHrAdmin() || isHrMaster() || isCeo()
       );
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      // 문서 ID(userId_연도)가 본인 것일 때만 생성 — 남의 문서 ID 를 선점해 작성을 막는 것을 차단
+      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid
+        && docId.matches('^' + request.auth.uid + '_.*');
       // 본인 작성/수정 OR HR관리자가 수정 요청 승인/거절 처리
       allow update: if isAuthenticated() && (
-        resource.data.userId == request.auth.uid ||
+        (resource.data.userId == request.auth.uid && request.resource.data.userId == resource.data.userId) ||
         isHrAdmin()
       );
     }
