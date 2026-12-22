@@ -90,7 +90,7 @@ interface Requester {
   isHr: boolean;
 }
 
-/** HR·CEO 는 전체 열람 */
+/** HR마스터·CEO 는 전체 열람 */
 function isAllAccess(r: Requester): boolean {
   return r.isHr || r.role === 'CEO';
 }
@@ -125,7 +125,8 @@ export async function POST(req: NextRequest) {
       uid,
       role: userData.role ?? 'MEMBER',
       orgId: userData.organizationId ?? undefined,
-      isHr: userData.isHrAdmin === true || userData.isHrMaster === true || userData.role === 'HR_ADMIN',
+      // 전체 열람은 HR마스터(와 CEO)만 — HR관리자(마스터 아님)는 본인 역할 범위로만 본다(§6-1)
+      isHr: userData.isHrMaster === true,
     };
 
     const body = await req.json().catch(() => ({}));

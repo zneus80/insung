@@ -61,7 +61,10 @@ export async function POST(req: NextRequest) {
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
     if (!idToken) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
     const app = getAdminApp();
-    const caller = await getAuth(app).verifyIdToken(idToken);
+    // 잘못되거나 만료된 토큰은 서버 오류(500)가 아니라 인증 실패(401)로 응답
+    let caller;
+    try { caller = await getAuth(app).verifyIdToken(idToken); }
+    catch { return NextResponse.json({ error: 'unauthorized' }, { status: 401 }); }
 
     // 2) 입력 검증 — kind: 'notification'(기본) | 'invite'(초대 메일)
     const { kind, userId, title, message, link, inviteToken } = await req.json();

@@ -71,10 +71,12 @@ export async function POST(req: NextRequest) {
     if (!userData || userData.isActive === false) return NextResponse.json({ error: 'user not found' }, { status: 403 });
     const role: string = userData.role ?? 'MEMBER';
     const orgId: string | undefined = userData.organizationId ?? undefined;
-    const allAccess = userData.isHrAdmin === true || userData.isHrMaster === true || role === 'HR_ADMIN' || role === 'CEO';
-
     const body = await req.json().catch(() => ({}));
     const collection: FormCollection = body.collection;
+    // 전체 열람: HR마스터·CEO. HR관리자(마스터 아님)는 '육성면담서'만 전체 열람(전사 육성면담서 확인 업무) —
+    // 자기평가·연말평가는 본인 역할 범위로만 본다(§6-1)
+    const isHrAdminOnly = userData.isHrAdmin === true || role === 'HR_ADMIN';
+    const allAccess = userData.isHrMaster === true || role === 'CEO' || (isHrAdminOnly && collection === 'mentoringForms');
     const mode: string = body.mode;
     const year = Number(body.year);
     if (!ALLOWED_COLLECTIONS.includes(collection)) return NextResponse.json({ error: 'invalid collection' }, { status: 400 });

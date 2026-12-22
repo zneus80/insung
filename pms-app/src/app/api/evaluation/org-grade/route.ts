@@ -46,7 +46,8 @@ export async function POST(req: NextRequest) {
 
     const me = (await db.collection('users').doc(uid).get()).data();
     if (!me || me.isActive === false) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
-    const allAccess = me.isHrAdmin === true || me.isHrMaster === true || me.role === 'HR_ADMIN' || me.role === 'CEO';
+    // 전체 열람은 HR마스터·CEO 만 — HR관리자(마스터 아님)는 일반 직원과 같은 범위(§6-1)
+    const allAccess = me.isHrMaster === true || me.role === 'CEO';
 
     // ── 등급 쿼터(배분표) 조회 — body.kind === 'quotas' ──
     //  배분표 문서에는 조직등급(orgGrade)이 함께 들어 있어, 직접 읽기를 열어 두면 공개 전 조직등급이 전 직원에게 새어 나간다.

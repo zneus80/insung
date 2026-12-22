@@ -568,15 +568,13 @@ export async function updateGoal(id: string, data: Partial<Goal>) {
 /** HR 전사 육성면담서·자기평가 '신규 제출' 작은 배지용 — since 이후 제출(submittedAt)된 육성면담서/자기평가가 있는지. */
 export async function hasNewFormSubmissionsSince(since: Date): Promise<boolean> {
   const ts = Timestamp.fromDate(since);
-  try {
-    const [m, s] = await Promise.all([
-      getDocs(query(collection(db, COLLECTIONS.MENTORING_FORMS), where('submittedAt', '>', ts), orderBy('submittedAt', 'desc'), limit(1))),
-      getDocs(query(collection(db, COLLECTIONS.SELF_EVALUATIONS), where('submittedAt', '>', ts), orderBy('submittedAt', 'desc'), limit(1))),
-    ]);
-    return !m.empty || !s.empty;
-  } catch {
-    return false; // 인덱스 준비 전·권한 등 실패 시 배지 미표시(비파괴)
-  }
+  // 각각 따로 판정 — HR관리자(마스터 아님)는 자기평가를 읽을 수 없으므로 육성면담서 쪽만으로 배지를 띄운다.
+  // 인덱스 준비 전·권한 등 실패한 쪽은 '없음'으로 본다(비파괴).
+  const [m, s] = await Promise.allSettled([
+    getDocs(query(collection(db, COLLECTIONS.MENTORING_FORMS), where('submittedAt', '>', ts), orderBy('submittedAt', 'desc'), limit(1))),
+    getDocs(query(collection(db, COLLECTIONS.SELF_EVALUATIONS), where('submittedAt', '>', ts), orderBy('submittedAt', 'desc'), limit(1))),
+  ]);
+  return (m.status === 'fulfilled' && !m.value.empty) || (s.status === 'fulfilled' && !s.value.empty);
 }
 
 /** 전사 '완료 항목' 신규 배지용 — since 이후 완료(COMPLETED) 전환된 목표가 있는지. (completedAt 단일 필드 범위쿼리) */
@@ -1102,105 +1100,33 @@ export async function computeViewableBy(
  */
 export async function recomputeViewableByForUser(
   userId: string,
-  orgsCache?: OrgTreeCache,
-  leadersCache?: OrgLeadersCache,
+  _orgsCache?: OrgTreeCache,
+  _leadersCache?: OrgLeadersCache,
 ): Promise<{ updated: number }> {
-  const user = await getUser(userId);
-  if (!user) return { updated: 0 };
-  const oCache = orgsCache ?? await loadOrgTreeCache();
-  const lCache = leadersCache ?? await loadOrgLeadersCache();
-  let updated = 0;
-
-  // individualEvaluations
-  const ieSnap = await getDocs(query(
-    collection(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS),
-    where('userId', '==', userId),
-  ));
-  for (const d of ieSnap.docs) {
-    const data = d.data();
-    const orgId = data.organizationId ?? user.organizationId;
-    const viewableBy = await computeViewableBy(userId, orgId, oCache, lCache);
-    await updateDoc(d.ref, { viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-
-  // selfEvaluations — doc 의 organizationId 우선 (다년도 보존)
-  const seSnap = await getDocs(query(
-    collection(db, COLLECTIONS.SELF_EVALUATIONS),
-    where('userId', '==', userId),
-  ));
-  for (const d of seSnap.docs) {
-    const data = d.data();
-    const orgId = (data.organizationId as string | undefined) ?? user.organizationId;
-    const viewableBy = await computeViewableBy(userId, orgId, oCache, lCache);
-    await updateDoc(d.ref, { viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-
-  // yearEndEvals
-  const yeSnap = await getDocs(query(
-    collection(db, COLLECTIONS.YEAR_END_EVALS),
-    where('userId', '==', userId),
-  ));
-  for (const d of yeSnap.docs) {
-    const data = d.data();
-    const orgId = data.organizationId ?? user.organizationId;
-    const viewableBy = await computeViewableBy(userId, orgId, oCache, lCache);
-    await updateDoc(d.ref, { viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-
-  // mentoringForms
-  const mfSnap = await getDocs(query(
-    collection(db, COLLECTIONS.MENTORING_FORMS),
-    where('userId', '==', userId),
-  ));
-  for (const d of mfSnap.docs) {
-    const data = d.data();
-    const orgId = data.organizationId ?? user.organizationId;
-    const viewableBy = await computeViewableBy(userId, orgId, oCache, lCache);
-    await updateDoc(d.ref, { viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-  return { updated };
+  // 서버에서 수행 — HR관리자는 평가 문서 내용을 읽을 권한이 없으므로(§6-1) 열람 목록만 서버가 고친다
+  return callEvalMaintenance<{ updated: number }>({ op: 'recomputeUser', userId });
 }
 
 /**
- * 한 조직과 그 산하 모든 조직의 모든 평가 viewableBy 를 재계산. 조직 leader 변경 시 호출.
- * 한 번의 조직 fetch 를 재사용하여 N×Orgs read 를 1×Orgs 로 줄임.
+ * 한 조직과 그 산하 모든 조직의 모든 평가 viewableBy 를 재계산. 조직 leader 변경 시 호출. (서버 수행)
  */
 export async function recomputeViewableByForOrgTree(rootOrgId: string): Promise<{ users: number; docs: number }> {
-  const cache = await loadOrgTreeCache();
-  const leadersCache = await loadOrgLeadersCache();
+  return callEvalMaintenance<{ users: number; docs: number }>({ op: 'recomputeOrgTree', orgId: rootOrgId });
+}
 
-  // rootOrgId 의 산하 조직 ID 집합 (BFS)
-  const descendantIds = new Set<string>([rootOrgId]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    cache.forEach((org, id) => {
-      if (!descendantIds.has(id) && org.parentId && descendantIds.has(org.parentId)) {
-        descendantIds.add(id);
-        changed = true;
-      }
-    });
-  }
-
-  // 영향받는 사용자 — organizationId 가 산하 조직 집합에 속한 모두
-  const usersSnap = await getDocs(collection(db, COLLECTIONS.USERS));
-  const affectedUserIds = usersSnap.docs
-    .filter(d => {
-      const data = d.data();
-      return data.organizationId && descendantIds.has(data.organizationId);
-    })
-    .map(d => d.id);
-
-  let totalDocs = 0;
-  for (const uid of affectedUserIds) {
-    const { updated } = await recomputeViewableByForUser(uid, cache, leadersCache);  // C-4: 캐시 재사용
-    totalDocs += updated;
-  }
-  return { users: affectedUserIds.length, docs: totalDocs };
+/** 평가 문서 유지보수 서버 호출(/api/admin/eval-maintenance) — HR관리자·HR마스터·CEO */
+async function callEvalMaintenance<T>(body: Record<string, unknown>): Promise<T> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) throw new Error('로그인이 필요합니다.');
+  const idToken = await fbUser.getIdToken();
+  const res = await fetch('/api/admin/eval-maintenance', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error ?? '평가 문서 갱신 실패');
+  return data as T;
 }
 
 // ─── 개인 평가 ────────────────────────────────
@@ -1397,36 +1323,7 @@ export async function getAllIndividualEvaluations(year: number): Promise<Individ
  * 반환: 생성 건수.
  */
 export async function seedIndividualEvaluations(year: number): Promise<{ created: number; skipped: number }> {
-  const [usersSnap, ieSnap, orgsCache, leadersCache] = await Promise.all([
-    getDocs(collection(db, COLLECTIONS.USERS)),
-    getDocs(query(collection(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS), where('cycleYear', '==', year))),
-    loadOrgTreeCache(),
-    loadOrgLeadersCache(),
-  ]);
-  const haveIE = new Set(ieSnap.docs.map(d => d.data().userId));
-  let created = 0, skipped = 0;
-  const tasks: Promise<any>[] = [];
-  for (const d of usersSnap.docs) {
-    const u = d.data() as User;
-    if (u.isActive === false) { skipped++; continue; }
-    // CEO·임원(EXECUTIVE)은 평가 권한자이지 평가 대상자가 아님 — 시드 제외
-    if (u.role === 'CEO' || u.role === 'EXECUTIVE') { skipped++; continue; }
-    if (!u.organizationId) { skipped++; continue; }
-    if (haveIE.has(d.id)) { skipped++; continue; }
-    const viewableBy = await computeViewableBy(d.id, u.organizationId, orgsCache, leadersCache);
-    tasks.push(addDoc(collection(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS), {
-      userId: d.id,
-      cycleYear: year,
-      organizationId: u.organizationId,
-      status: 'NOT_STARTED',
-      viewableBy,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }));
-    created++;
-  }
-  await Promise.all(tasks);
-  return { created, skipped };
+  return callEvalMaintenance<{ created: number; skipped: number }>({ op: 'seed', year });
 }
 
 /**
@@ -1436,47 +1333,7 @@ export async function seedIndividualEvaluations(year: number): Promise<{ created
  * 반환: 갱신 건수.
  */
 export async function migrateCurrentYearEvalOrg(userId: string, newOrgId: string, year: number): Promise<{ updated: number }> {
-  const oCache = await loadOrgTreeCache();
-  const lCache = await loadOrgLeadersCache();
-  const viewableBy = await computeViewableBy(userId, newOrgId, oCache, lCache);
-  let updated = 0;
-
-  // individualEvaluations
-  const ieSnap = await getDocs(query(
-    collection(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS),
-    where('userId', '==', userId),
-    where('cycleYear', '==', year),
-  ));
-  for (const d of ieSnap.docs) {
-    await updateDoc(d.ref, { organizationId: newOrgId, viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-
-  // selfEvaluations (docId = userId_year)
-  const seId = selfEvalDocId(userId, year);
-  const seDoc = await getDoc(doc(db, COLLECTIONS.SELF_EVALUATIONS, seId));
-  if (seDoc.exists()) {
-    await updateDoc(seDoc.ref, { organizationId: newOrgId, viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-
-  // mentoringForms (docId = userId_year)
-  const mfId = mentoringDocId(userId, year);
-  const mfDoc = await getDoc(doc(db, COLLECTIONS.MENTORING_FORMS, mfId));
-  if (mfDoc.exists()) {
-    await updateDoc(mfDoc.ref, { organizationId: newOrgId, viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-
-  // yearEndEvals (docId = userId_year)
-  const yeId = yearEndEvalDocId(userId, year);
-  const yeDoc = await getDoc(doc(db, COLLECTIONS.YEAR_END_EVALS, yeId));
-  if (yeDoc.exists()) {
-    await updateDoc(yeDoc.ref, { organizationId: newOrgId, viewableBy, updatedAt: serverTimestamp() });
-    updated++;
-  }
-
-  return { updated };
+  return callEvalMaintenance<{ updated: number }>({ op: 'migrateYear', userId, newOrgId, year });
 }
 
 /**
@@ -2199,36 +2056,14 @@ export async function withdrawSelfEvalEditRequest(userId: string, year: number) 
 }
 
 /** HR → 개인: 수정 허가 → 자기평가를 DRAFT 로 되돌림, 요청 필드 초기화 */
-export async function approveSelfEvalEdit(userId: string, year: number, hrUserId: string) {
-  const ref = doc(db, COLLECTIONS.SELF_EVALUATIONS, selfEvalDocId(userId, year));
-  const { deleteField: del } = await import('firebase/firestore');
-  await updateDoc(ref, {
-    status: 'DRAFT',
-    editRequestPending: false,
-    editRequestReason: del(),
-    editRequestedAt: del(),
-    editRequestApprovedBy: hrUserId,
-    editRequestApprovedAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  // 평가 체인 동기화 — 자기평가가 DRAFT 로 돌아가므로, 아직 자기평가 단계에 머문 IE 는 미시작으로 복귀
-  // (팀장 검토 이후 단계면 체인은 건드리지 않음)
-  const ie = await getIndividualEvaluation(userId, year);
-  if (ie?.status === 'SELF_SUBMITTED') {
-    await upsertIndividualEvaluation(userId, year, { status: 'NOT_STARTED' });
-  }
+export async function approveSelfEvalEdit(userId: string, year: number, _hrUserId: string) {
+  // 서버 수행 — 자기평가를 작성 중으로 되돌리고, 자기평가 단계에 머문 개인평가는 미시작으로 복귀
+  await callEvalMaintenance({ op: 'resolveSelfEvalEdit', userId, year, approve: true });
 }
 
 /** HR → 개인: 수정 거절 → SUBMITTED 유지, 요청 필드만 초기화 */
 export async function rejectSelfEvalEdit(userId: string, year: number) {
-  const ref = doc(db, COLLECTIONS.SELF_EVALUATIONS, selfEvalDocId(userId, year));
-  const { deleteField: del } = await import('firebase/firestore');
-  await updateDoc(ref, {
-    editRequestPending: false,
-    editRequestReason: del(),
-    editRequestedAt: del(),
-    updatedAt: serverTimestamp(),
-  });
+  await callEvalMaintenance({ op: 'resolveSelfEvalEdit', userId, year, approve: false });
 }
 
 /** HR 관리자 (isHrAdmin === true) 목록 */
