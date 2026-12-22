@@ -29,7 +29,7 @@ import Header from '@/components/layout/Header';
 import { Button } from '@/components/ui/button';
 import { cn, shiftEnterSubmit } from '@/lib/utils';
 import {
-  ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Plus, Trash2, Pencil, Star, Printer, Save, Lock, ChevronUp, ChevronDown, Info,
+  ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Plus, Trash2, Pencil, Star, Printer, Save, Lock, GripVertical, Info,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { findDescendantIds } from '@/components/goals/OrgGoalTree';
@@ -771,15 +771,18 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
     return ids.map(id => ({ id, name: userNames[id] ?? '?' }));
   }
 
-  // 핵심업무 골 블록 순서 변경 (▲▼) — weeklyOrder 재인덱싱 후 변경된 골만 저장
+  // 핵심업무 골 블록 순서 변경 (제목 왼쪽 :: 드래그) — weeklyOrder 재인덱싱 후 변경된 골만 저장
   const [reordering, setReordering] = useState(false);
-  async function moveGoalBlock(goalId: string, dir: 'up' | 'down') {
-    if (reordering) return;
+  const [dragGoalId, setDragGoalId] = useState<string | null>(null);
+  const [overGoalId, setOverGoalId] = useState<string | null>(null);
+  async function moveGoalTo(goalId: string, targetId: string) {
+    if (reordering || goalId === targetId) return;
     const ordered = [...activeGoals];
-    const idx = ordered.findIndex(g => g.id === goalId);
-    const swap = dir === 'up' ? idx - 1 : idx + 1;
-    if (idx < 0 || swap < 0 || swap >= ordered.length) return;
-    [ordered[idx], ordered[swap]] = [ordered[swap], ordered[idx]];
+    const from = ordered.findIndex(g => g.id === goalId);
+    const to = ordered.findIndex(g => g.id === targetId);
+    if (from < 0 || to < 0) return;
+    const [moved] = ordered.splice(from, 1);
+    ordered.splice(to, 0, moved);
     const prevOrder = new Map(activeGoals.map(g => [g.id, g.weeklyOrder]));
     const reindexed = ordered.map((g, i) => ({ ...g, weeklyOrder: i }));
     setActiveGoals(reindexed); // 낙관적 반영
@@ -986,6 +989,59 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
     queueOps([op]);
   }
 
+  // Has Done → Will Do 드래그 복사 — 손잡이(::)에서만 시작하므로 본문 텍스트 선택에는 영향 없음
+  const [dragItemId, setDragItemId] = useState<string | null>(null);
+  const dragItem = dragItemId ? hasDoneItems.find(i => i.id === dragItemId) : undefined;
+
+  // 활성 전 주차(preActive)는 전부 일반업무로 다루므로 목표 연결 없이 복사
+  const dropGoalIdOf = (item: SimpleTaskItem) => (preActive ? undefined : item.goalId || undefined);
+
+  function copyToWillDo(item: SimpleTaskItem) {
+    if (isBodyLocked || !canWriteGoalItem(item.goalId)) return;
+    // 별표(important·starredBy)는 제외(차주 이월 시 연 5개 제한 우회 방지), 이월 마커도 제외. 작성자는 복사한 사람.
+    const { title, content, participantIds } = item;
+    const goalId = dropGoalIdOf(item);
+    const copied: SimpleTaskItem = {
+      id: crypto.randomUUID(), title, content,
+      ...(goalId ? { goalId } : {}),
+      ...(participantIds ? { participantIds: [...participantIds] } : {}),
+      authorId: currentUser.id, authorName: currentUser.name,
+    };
+    setWillDoItems([...willDoItems, copied]);
+    queueOps([{ kind: 'upsertItem', section: 'wd', item: copied }]);
+    toast.success('다음 주 계획으로 복사했습니다.');
+  }
+
+  // Will Do 드롭 영역 — 같은 목표(또는 일반업무끼리)일 때만 허용
+  function dropZoneProps(section: 'hd' | 'wd', goalId?: string) {
+    if (section !== 'wd' || !dragItem || dropGoalIdOf(dragItem) !== goalId) return {};
+    const allow = (e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; };
+    return {
+      onDragEnter: allow, onDragOver: allow,
+      onDrop: (e: React.DragEvent) => { e.preventDefault(); copyToWillDo(dragItem); setDragItemId(null); },
+      'data-drop-active': true,
+    };
+  }
+  // 목표 블록 — 목표 순서 드래그 중이면 순서 변경 대상, 아니면 항목 복사 드롭 영역
+  function goalBlockDropProps(section: 'hd' | 'wd', goalId: string) {
+    if (!dragGoalId) return dropZoneProps(section, goalId);
+    if (dragGoalId === goalId) return {};
+    const allow = (e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; setOverGoalId(goalId); };
+    return {
+      onDragEnter: allow, onDragOver: allow,
+      onDragLeave: (e: React.DragEvent) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOverGoalId(p => p === goalId ? null : p);
+      },
+      onDrop: (e: React.DragEvent) => {
+        e.preventDefault();
+        moveGoalTo(dragGoalId, goalId);
+        setDragGoalId(null); setOverGoalId(null);
+      },
+      ...(overGoalId === goalId ? { 'data-drop-active': true } : {}),
+    };
+  }
+  const DROP_ZONE_CLASS = 'data-[drop-active]:bg-blue-50 data-[drop-active]:ring-2 data-[drop-active]:ring-inset data-[drop-active]:ring-blue-300';
+
   function renderItemRow(section: 'hd' | 'wd', item: SimpleTaskItem, isGreen: boolean) {
     if (editing(section, item.id)) {
       return (
@@ -997,6 +1053,20 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
     const hasTitle = !!item.title?.trim();
     return (
       <div key={item.id} className={cn('flex items-start gap-2.5 px-3 py-2.5 group hover:bg-gray-50 transition-colors', item.important && 'bg-amber-50/60')}>
+        {section === 'hd' && !isBodyLocked && canWriteGoalItem(item.goalId) && (
+          <span draggable title="드래그하여 다음 주 계획(Will Do)으로 복사"
+            onDragStart={e => {
+              e.dataTransfer.effectAllowed = 'copy';
+              e.dataTransfer.setData('application/x-weekly-item', item.id);
+              const row = e.currentTarget.parentElement;
+              if (row) e.dataTransfer.setDragImage(row, 12, 12);
+              setDragItemId(item.id);
+            }}
+            onDragEnd={() => setDragItemId(null)}
+            className="hidden md:block shrink-0 mt-0.5 -ml-1 py-0.5 select-none cursor-grab active:cursor-grabbing text-gray-300 hover:text-blue-500 transition-colors">
+            <GripVertical className="h-4 w-4" />
+          </span>
+        )}
         {/* 별표(주요 일반업무실적)는 일반업무 항목에만 — 본문 잠금(과거 주차)이어도 편집권자/미확정연도면 토글 가능 */}
         {isGreen && editable && !yearLocked && !item.goalId && (
           <button onClick={() => toggleImportant(section, item.id)} title={item.important ? '중요 해제' : '중요 표시 (자기평가 주요 일반업무 연동, 연 5개)'}
@@ -1104,7 +1174,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   function generalBlock(section: 'hd' | 'wd', items: SimpleTaskItem[], isGreen: boolean) {
     const general = preActive ? items : items.filter(i => !i.goalId); // 활성 전 주차: 전부 일반업무로 표시
     return (
-      <div>
+      <div {...dropZoneProps(section, undefined)} className={cn('h-full', DROP_ZONE_CLASS)}>
         <div className="px-4 py-1.5 bg-gray-100/70 border-b text-[11px] font-bold text-gray-600">일반업무</div>
         <div className="divide-y">{general.map(it => renderItemRow(section, it, isGreen))}</div>
         {renderAdd(section, undefined)}
@@ -1117,26 +1187,23 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
     const gItems = items.filter(i => i.goalId === g.id);
     const pct = goalProgress[g.id] ?? g.progress ?? 0;
     return (
-      <div key={g.id} className="border-b last:border-b-0">
+      <div key={g.id} {...goalBlockDropProps(section, g.id)} className={cn('h-full border-b last:border-b-0', DROP_ZONE_CLASS)}>
         <div className="flex items-center gap-2 px-3 py-2 bg-gray-50/60">
           {/* 골 블록 순서 변경 — Has Done 섹션에서만 노출(순서는 양쪽 공통 반영) */}
-          {isGreen && !isBodyLocked && (() => {
-            const gi = activeGoals.findIndex(x => x.id === g.id);
-            return (
-              <div className="flex flex-col -my-1 shrink-0">
-                <button type="button" disabled={reordering || gi <= 0}
-                  onClick={() => moveGoalBlock(g.id, 'up')}
-                  className="rounded p-0.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="위로">
-                  <ChevronUp className="h-3.5 w-3.5" />
-                </button>
-                <button type="button" disabled={reordering || gi < 0 || gi >= activeGoals.length - 1}
-                  onClick={() => moveGoalBlock(g.id, 'down')}
-                  className="rounded p-0.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="아래로">
-                  <ChevronDown className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            );
-          })()}
+          {isGreen && !isBodyLocked && activeGoals.length > 1 && (
+            <span draggable={!reordering} title="드래그하여 목표 순서 변경"
+              onDragStart={e => {
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('application/x-weekly-goal', g.id);
+                const header = e.currentTarget.parentElement;
+                if (header) e.dataTransfer.setDragImage(header, 12, 12);
+                setDragGoalId(g.id);
+              }}
+              onDragEnd={() => { setDragGoalId(null); setOverGoalId(null); }}
+              className="hidden md:block shrink-0 -ml-1 py-0.5 select-none cursor-grab active:cursor-grabbing text-gray-400 hover:text-blue-600 transition-colors">
+              <GripVertical className="h-4 w-4" />
+            </span>
+          )}
           <span className="flex-1 text-sm font-semibold text-gray-800 truncate" title={g.title}>{g.title}</span>
           {isGreen && (
             <div className="flex items-center gap-1.5 shrink-0">
