@@ -14,7 +14,8 @@ import { toast } from 'sonner';
 import { format } from 'date-fns';
 import { ko } from 'date-fns/locale';
 import { CalendarDays, Eye, Building2 } from 'lucide-react';
-import { seedIndividualEvaluations, getOrgEvalPublish, setOrgEvalPublish } from '@/lib/firestore';
+import { seedIndividualEvaluations, getOrgEvalPublish, setOrgEvalPublish, getAllUsers, getAllIndividualEvaluations } from '@/lib/firestore';
+import { isUnder6mAtYearEnd } from '@/lib/tenure';
 
 interface EvalPeriod {
   year: number;
@@ -39,9 +40,9 @@ function EvaluationPeriodContent() {
   // 공개 작업은 활성연도에 묶지 않고 연도를 골라서 한다(활성연도 전환 없이 과거연도 공개 가능).
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const CURRENT_YEAR = selectedYear ?? activeYear;   // 선택연도(미선택 시 활성연도)
-  // 공개 권한: 개인평가 공개 = HR마스터 전용(개인등급은 HR마스터/CEO만 열람), 조직평가 공개 = HR마스터 + HR관리자.
+  // 공개 권한: 개인평가 공개 = HR마스터 전용(개인등급은 HR마스터/CEO만 열람), 조직평가 공개 = HR마스터·CEO(§6-1, 보안 규칙과 동일).
   const isHrMaster = !!userProfile?.isHrMaster;
-  const isHrAdmin = !!userProfile?.isHrAdmin;
+  const canPublishOrg = isHrMaster || userProfile?.role === 'CEO';
   const [period, setPeriod] = useState<EvalPeriod | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -122,8 +123,26 @@ function EvaluationPeriodContent() {
 
   async function handlePublish() {
     if (!period) { toast.error('먼저 평가 기간을 저장하세요.'); return; }
-    if (!confirm('평가 결과를 전체 팀원에게 공개하시겠습니까?')) return;
     if (!userProfile) return;
+    // 공개 전 점검 — 최종 확정되지 않은 평가 대상자. 공개해도 이 인원에게는 등급이 표시되지 않는다(서버가 최종 확정분만 제공).
+    let notice: string;
+    try {
+      const [users, evals] = await Promise.all([getAllUsers(), getAllIndividualEvaluations(CURRENT_YEAR)]);
+      const finalIds = new Set(evals.filter(e => e.status === 'EXEC_CONFIRMED' || e.status === 'PUBLISHED').map(e => e.userId));
+      const targets = users.filter(u => u.isActive && (u.role === 'MEMBER' || u.role === 'TEAM_LEAD') && !isUnder6mAtYearEnd(u.hireDate, CURRENT_YEAR));
+      const pending = targets.filter(u => !finalIds.has(u.id));
+      if (pending.length === 0) {
+        notice = `평가 대상자 ${targets.length}명 전원이 최종 확정되었습니다.`;
+      } else {
+        const names = pending.slice(0, 5).map(u => u.name).join(', ');
+        notice = `⚠ 아직 최종 확정되지 않은 평가 대상자가 ${pending.length}명 있습니다. (대상 ${targets.length}명)\n`
+          + `   ${names}${pending.length > 5 ? ` 외 ${pending.length - 5}명` : ''}\n`
+          + '공개해도 이 인원에게는 등급이 표시되지 않으며, 최종 확정되는 대로 본인 화면에 표시됩니다.';
+      }
+    } catch {
+      notice = '⚠ 확정 현황을 확인하지 못했습니다. 평가등급 확정이 끝났는지 먼저 확인하세요.';
+    }
+    if (!confirm(`${CURRENT_YEAR}년 개인평가결과를 전체 팀원·팀장에게 공개하시겠습니까?\n\n${notice}`)) return;
     setPublishing(true);
     try {
       await setDoc(doc(db, 'evaluationPeriods', docId), {
@@ -321,8 +340,8 @@ function EvaluationPeriodContent() {
         </div>
         )}
 
-        {/* 조직평가결과 공개 — HR마스터 + HR관리자. 공개 전에는 팀원·팀장에게 조직등급 미노출. */}
-        {(isHrMaster || isHrAdmin) && (
+        {/* 조직평가결과 공개 — HR마스터·CEO 전용(§6-1). 공개 전에는 팀원·팀장에게 조직등급 미노출. */}
+        {canPublishOrg && (
           <div className="rounded-xl border bg-white p-6 space-y-4">
             <div className="flex items-center gap-2 mb-1">
               <Building2 className="h-5 w-5 text-green-600" />

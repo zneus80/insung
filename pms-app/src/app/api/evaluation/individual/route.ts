@@ -31,7 +31,8 @@ import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-a
 import { getFirestore, Firestore, Timestamp } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import { computeEvalReadScopeOrgIds } from '@/lib/eval-authz';
-import { leadsAnyEvalUnit } from '@/lib/org-eval';
+import { getEffectiveEvalRole, getDescendantOrgIds } from '@/lib/approval-filters';
+import { isEvalUnitOrg, nearestEvalUnitId } from '@/lib/org-eval';
 import type { Organization } from '@/types';
 
 const COLLECTION = 'individualEvaluations';
@@ -76,10 +77,30 @@ function maskForSelf(e: any, published: boolean) {
     id: e.id, userId: e.userId, organizationId: e.organizationId, cycleYear: e.cycleYear,
     status: e.status, createdAt: e.createdAt, updatedAt: e.updatedAt,
   };
-  if (published) {
+  // 공개 + '최종 확정'된 평가만 — 배정만 되고 확정 전인 등급은 공개 후에도 결과로 내주지 않는다
+  if (published && isFinalEval(e)) {
     if (e.execGrade !== undefined) out.execGrade = e.execGrade;
     if (e.execComment !== undefined) out.execComment = e.execComment;
   }
+  return out;
+}
+
+/** 최종 확정된 평가인가 — 배정만 된 상태(execGrade 는 있으나 확정 전)는 결과가 아니다 */
+function isFinalEval(e: any): boolean {
+  return e?.status === 'EXEC_CONFIRMED' || e?.status === 'PUBLISHED';
+}
+
+/** 임원 배정·확정 관련 필드 — 그 문서의 확정자가 아니면 '공개 + 최종 확정' 전에는 주지 않는다 */
+const EXEC_FIELDS = [
+  'execGrade', 'execComment', 'execConfirmedBy', 'execConfirmedAt',
+  'unitConfirmedBy', 'unitConfirmedAt', 'reviseComment', 'reviseBy', 'reviseAt',
+] as const;
+/** 본부장 2차 의견 필드 — 2차 의견 작성자(본부장)·확정자가 아니면 주지 않는다(팀장에게 비노출) */
+const HQ_FIELDS = ['hqGrade', 'hqComment', 'hqReviewedBy', 'hqReviewedAt'] as const;
+
+function omitFields(e: any, keys: readonly string[]): any {
+  const out = { ...e };
+  for (const k of keys) delete out[k];
   return out;
 }
 
@@ -144,34 +165,116 @@ export async function POST(req: NextRequest) {
       }
       return publishedCache;
     }
-    // HR·CEO 가 아니면:
-    //  · 결과에 섞인 '본인 문서'는 항상 마스킹(팀장이 자기 조직 스코프로 자기 평가를 받아가는 경우 포함)
-    //  · 임원(등급 배정·확정자)이 아닌 평가자(팀장·본부장)에게는 공개 전 '임원 배정/확정 등급'을 주지 않는다
-    //    (§6-1: 평가확정된 개인의 등급·배정 현황은 팀원·팀장·본부장에게 비노출). 상태(status)와 본인이 쓴 의견은 유지.
+    // 조직 목록은 요청 1회당 한 번만 읽는다
+    let orgsCache: Organization[] | null = null;
+    async function getOrgs(): Promise<Organization[]> {
+      if (!orgsCache) orgsCache = await loadAllOrgs(db);
+      return orgsCache;
+    }
+
+    // 요청자와 문서의 관계 판정(문서별) — 화면의 권한 규칙과 동일하게 맞춘다.
+    //  · confirms   : 그 문서(소속 평가 단위)의 등급 배정·확정자인가 — 평가등급확정 화면의 SOLE/UNIT/FINAL 과 같은 규칙
+    //                 (평가 단위 리더, 또는 단위 위쪽에서 가장 가까운 임원 리더). 임원 역할이라도
+    //                 평가 단위 아래의 본부장·부공장장·차순위 임원은 해당하지 않는다(§6-1).
+    //  · reviewsAsHq: 그 문서의 2차(본부장) 의견 작성자인가 — 팀원평가 화면의 본부장 판별과 같은 규칙
+    interface ViewerCtx { confirms(orgId?: string): boolean; reviewsAsHq(orgId?: string): boolean }
+    let viewerCtx: ViewerCtx | null = null;
+    async function getViewerCtx(): Promise<ViewerCtx> {
+      if (viewerCtx) return viewerCtx;
+      const allOrgs = await getOrgs();
+      const activeOrgs = allOrgs.filter(o => !o.archivedAt);
+      const byId = new Map(activeOrgs.map(o => [o.id, o]));
+
+      const roleCache = new Map<string, string | null>();
+      async function roleOf(userId: string): Promise<string | null> {
+        if (userId === uid) return requester.role;
+        if (!roleCache.has(userId)) {
+          const snap = await db.collection('users').doc(userId).get();
+          roleCache.set(userId, snap.exists ? ((snap.data()?.role as string | undefined) ?? null) : null);
+        }
+        return roleCache.get(userId) ?? null;
+      }
+      // 단위 위쪽에서 가장 가까운 임원(EXECUTIVE) 리더 — 없으면 null(단위 리더 단독 확정)
+      async function higherExecOf(unit: Organization): Promise<string | null> {
+        let cur = unit.parentId ? byId.get(unit.parentId) : undefined;
+        for (let guard = 0; cur && guard < 20; guard++) {
+          if (cur.leaderId && (await roleOf(cur.leaderId)) === 'EXECUTIVE') return cur.leaderId;
+          cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+        }
+        return null;
+      }
+
+      const ledIds = new Set(activeOrgs.filter(o => o.leaderId === uid).map(o => o.id));
+      const confirmUnits = new Set<string>();
+      if (ledIds.size > 0) {
+        for (const unit of activeOrgs.filter(o => isEvalUnitOrg(o, activeOrgs))) {
+          if (unit.leaderId === uid) { confirmUnits.add(unit.id); continue; }
+          if (requester.role !== 'EXECUTIVE') continue;
+          // 내가 이 단위의 상위 조직 리더일 때만 '가장 가까운 상위 임원'인지 확인한다
+          let leadsAncestor = false;
+          let cur = unit.parentId ? byId.get(unit.parentId) : undefined;
+          for (let guard = 0; cur && guard < 20; guard++) {
+            if (ledIds.has(cur.id)) { leadsAncestor = true; break; }
+            cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+          }
+          if (leadsAncestor && (await higherExecOf(unit)) === uid) confirmUnits.add(unit.id);
+        }
+      }
+      // 관여 단위가 하나도 없는 최상위 임원 — 확정 화면이 본인 소속 평가 단위를 맡기는 것과 동일
+      if (confirmUnits.size === 0 && requester.orgId
+        && getEffectiveEvalRole(uid, requester.role, requester.orgId, allOrgs) === 'EXEC_TOP') {
+        const fb = nearestEvalUnitId(requester.orgId, activeOrgs);
+        if (fb) confirmUnits.add(fb);
+      }
+      const unitOfOrg = new Map<string, string | null>();
+      function confirms(orgId?: string): boolean {
+        if (!orgId || confirmUnits.size === 0) return false;
+        if (!unitOfOrg.has(orgId)) unitOfOrg.set(orgId, nearestEvalUnitId(orgId, allOrgs));
+        const unit = unitOfOrg.get(orgId);
+        return !!unit && confirmUnits.has(unit);
+      }
+
+      // 본부장 판별: 본부(HEADQUARTERS) 리더, 또는 리더 미지정 환경에서 본부 소속 임원·팀장
+      const ledHq = allOrgs.filter(o => o.leaderId === uid && o.type === 'HEADQUARTERS');
+      const home = requester.orgId ? allOrgs.find(o => o.id === requester.orgId) : undefined;
+      const hqRoots = ledHq.length > 0
+        ? ledHq
+        : (home?.type === 'HEADQUARTERS' && (requester.role === 'EXECUTIVE' || requester.role === 'TEAM_LEAD')) ? [home] : [];
+      const hqScope = new Set(hqRoots.flatMap(o => getDescendantOrgIds(o.id, allOrgs)));
+      function reviewsAsHq(orgId?: string): boolean {
+        return !!orgId && hqScope.has(orgId);
+      }
+
+      viewerCtx = { confirms, reviewsAsHq };
+      return viewerCtx;
+    }
+
+    // HR마스터·CEO 가 아니면 문서별로 가린다:
+    //  · 본인 문서 — 항상 마스킹(공개 + 최종 확정 후의 최종 등급·의견만)
+    //  · 그 문서의 확정자 — 전부 제공(배정·확정 업무)
+    //  · 그 외 평가자(팀장·본부장·차순위 임원)
+    //      - 임원 배정/확정 정보는 '공개 + 최종 확정' 후에만 (§6-1: 확정 등급·배정 현황은 팀원·팀장·본부장에게 비노출)
+    //      - 본부장 2차 의견은 2차 의견 작성자 본인 범위에서만(팀장에게는 주지 않는다)
+    //    상태(status)와 본인이 쓴 의견은 유지.
     async function protectSelf(list: any[]): Promise<any[]> {
       if (allAccess || list.length === 0) return list;
-      // 등급 배정·확정자 = 임원 역할 또는 평가단위 조직의 리더(임원이 아닌 본부장·팀장이 평가단위를 맡은 경우 포함)
-      let hideExec = requester.role !== 'EXECUTIVE';
-      if (hideExec) {
-        const orgs = await loadAllOrgs(db);
-        if (leadsAnyEvalUnit(uid, orgs)) hideExec = false;
-      }
-      if (!hideExec && !list.some(e => e.userId === uid)) return list;
       const pub = await isPublished();
+      if (list.every(e => e.userId === uid)) return list.map(e => maskForSelf(e, pub));
+      const ctx = await getViewerCtx();
       return list.map(e => {
         if (e.userId === uid) return maskForSelf(e, pub);
-        if (hideExec && !pub) {
-          const { execGrade, execComment, execConfirmedBy, execConfirmedAt, unitConfirmedBy, unitConfirmedAt, reviseComment, reviseBy, reviseAt, ...rest } = e;
-          return rest;
-        }
-        return e;
+        if (ctx.confirms(e.organizationId)) return e;
+        let out = e;
+        if (!(pub && isFinalEval(e))) out = omitFields(out, EXEC_FIELDS);
+        if (!(ctx.reviewsAsHq(e.organizationId) || e.hqReviewedBy === uid)) out = omitFields(out, HQ_FIELDS);
+        return out;
       });
     }
     // 조직 스코프는 필요할 때만 계산 (allAccess 면 불필요)
     let scope: Set<string> | null = null;
     async function getScope(): Promise<Set<string>> {
       if (!scope) {
-        const allOrgs = await loadAllOrgs(db);
+        const allOrgs = await getOrgs();
         scope = new Set(computeEvalReadScopeOrgIds(requester.uid, requester.role, requester.orgId, allOrgs));
       }
       return scope;

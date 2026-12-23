@@ -331,9 +331,16 @@ function UsersContent() {
     setShowDialog(true);
   }
 
+  // HR 마스터·최고관리자 계정은 HR 마스터·최고관리자만 수정·비활성화할 수 있다(보안 규칙과 동일).
+  //  화면에서 먼저 막지 않으면 목표 이관 같은 앞 단계가 실행된 뒤 저장만 거부된다.
+  const isTopAdmin = !!userProfile?.isHrMaster || userProfile?.role === 'CEO';
+  const isProtectedAccount = (u: User) => !isTopAdmin && (!!u.isHrMaster || u.role === 'CEO');
+  const PROTECTED_MSG = 'HR 마스터·최고관리자 계정은 HR 마스터만 수정할 수 있습니다.';
+
   // 초대 방식: Firestore에 정보만 저장 (isActive: false)
   async function handleSave() {
     if (!form.name) { toast.error('이름을 입력하세요.'); return; }
+    if (editing && isProtectedAccount(editing)) { toast.error(PROTECTED_MSG); return; }
     // 사용자 조직 변경 시 기존 목표 처리 방식 묻기 (v0.75 B14)
     let goalsAction: 'transfer' | 'migrate' | 'abandon' | null = null;
     if (editing && form.organizationId && editing.organizationId !== form.organizationId) {
@@ -634,12 +641,18 @@ function UsersContent() {
   }
 
   async function toggleActive(user: User) {
+    if (isProtectedAccount(user)) { toast.error(PROTECTED_MSG); return; }
     const nextActive = !user.isActive;
     // 활성화 시 wasActivated=true 영구 표기 (재활성화 포함). 비활성화 시 wasActivated 는 유지.
-    await updateUser(user.id, nextActive
-      ? { isActive: true, wasActivated: true }
-      : { isActive: false }
-    );
+    try {
+      await updateUser(user.id, nextActive
+        ? { isActive: true, wasActivated: true }
+        : { isActive: false }
+      );
+    } catch (e: any) {
+      toast.error(`처리에 실패했습니다: ${e?.message ?? ''}`);
+      return;
+    }
     toast.success(user.isActive ? '비활성화했습니다.' : '활성화했습니다.');
     await load();
   }

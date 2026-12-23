@@ -51,6 +51,18 @@ export function ActiveYearProvider({ children }: { children: React.ReactNode }) 
 
   const isYearLocked = (year: number) => lockedYears.includes(year);
 
+  // 활성 연도를 읽어오기 전에는 하위 화면을 그리지 않는다.
+  //  달력 연도(초기값)와 활성 연도가 다른 기간(예: 1월 — 전년도 평가 진행 중)에 화면이 달력 연도로 먼저 열리면,
+  //  처음 값으로 연도를 고정하는 화면(육성면담서·평가결과)과 처음 한 번만 조회하는 화면(팀원평가·대시보드)이
+  //  엉뚱한 연도로 굳는다. 첫 응답까지 잠깐 로딩을 보여 주고, 구독 실패 시에는 기존처럼 달력 연도로 진행한다.
+  if (loading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-blue-600 border-t-transparent" />
+      </div>
+    );
+  }
+
   return (
     <ActiveYearContext.Provider value={{
       activeYear, calendarYear: CALENDAR_YEAR, loading,

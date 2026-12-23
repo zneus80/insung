@@ -101,7 +101,7 @@ export async function POST(req: NextRequest) {
     try {
       const decoded = await auth.verifyIdToken(token);
       const userData = (await db.collection('users').doc(decoded.uid).get()).data();
-      if (!userData?.isHrMaster) return NextResponse.json({ error: 'forbidden: HR master required' }, { status: 403 });
+      if (!userData || userData.isActive === false || userData.isHrMaster !== true) return NextResponse.json({ error: 'forbidden: HR master required' }, { status: 403 });
       authed = true;
     } catch {
       // Cloud Scheduler OIDC 토큰 — Google 공개키로 서명까지 검증(lib/scheduler-auth)

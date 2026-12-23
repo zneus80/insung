@@ -387,6 +387,8 @@ function MemberResultView({
     load();
   }, [userProfile, selectedYear]);
 
+  const isFinal = eval_?.status === 'EXEC_CONFIRMED' || eval_?.status === 'PUBLISHED';
+
   if (loading) {
     return (
       <div className={standalone ? 'flex flex-col h-full' : 'flex-1 flex items-center justify-center'}>
@@ -450,7 +452,8 @@ function MemberResultView({
               <h2 className="font-semibold text-gray-900">{selectedYear}년 개인 평가결과</h2>
               <div className="flex items-center gap-3">
                 <span className="text-sm text-gray-500">최종 평가등급</span>
-                {eval_.execGrade ? (
+                {/* 최종 확정(EXEC_CONFIRMED/PUBLISHED)된 등급만 표시 — 배정만 되고 확정 전인 등급은 결과가 아니다 */}
+                {isFinal && eval_.execGrade ? (
                   <span className={`rounded-full px-4 py-1 text-sm font-bold ${GRADE_LABELS[eval_.execGrade]?.color}`}>
                     {GRADE_LABELS[eval_.execGrade]?.label}
                   </span>
@@ -458,7 +461,7 @@ function MemberResultView({
                   <span className="text-sm text-gray-400">미확정</span>
                 )}
               </div>
-              {eval_.execComment && (
+              {isFinal && eval_.execComment && (
                 <div className="rounded-lg bg-gray-50 p-4 space-y-1">
                   <p className="text-xs font-medium text-gray-500">최종 평가 의견</p>
                   <p className="text-sm text-gray-700">{eval_.execComment}</p>

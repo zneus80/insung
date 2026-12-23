@@ -15,7 +15,7 @@ import {
   getMentoringForm,
   approveSelfEvalEdit,
   rejectSelfEvalEdit,
-  getSelfEvaluation,
+  getSelfEvalEditPending,
   getUser,
   createNotification,
 } from '@/lib/firestore';
@@ -146,17 +146,19 @@ export default function NotificationsPage() {
     if (!params) { toast.error('알림 정보가 올바르지 않습니다.'); return; }
     setProcessingId(n.id);
     try {
-      const current = await getSelfEvaluation(params.userId, params.year);
-      if (!current || !current.editRequestPending) {
+      // 대기 여부는 서버에 묻는다 — HR관리자(마스터 아님)는 자기평가를 읽을 수 없어, 직접 조회하면
+      //  항상 '없음'으로 나와 처리할 수 없었다.
+      const markStale = async () => {
         setProcessedMap(prev => ({ ...prev, [n.id]: 'STALE' }));
         await markNotificationRead(n.id);
         setItems(prev => prev.map(it => it.id === n.id ? { ...it, read: true } : it));
         toast.info('이미 처리된 요청입니다.');
-        return;
-      }
+      };
+      if (!(await getSelfEvalEditPending(params.userId, params.year))) { await markStale(); return; }
       const requester = await getUser(params.userId);
       if (action === 'APPROVE') {
-        await approveSelfEvalEdit(params.userId, params.year, userProfile.id);
+        // 그 사이 다른 HR이 처리했거나 본인이 회수했으면 서버가 처리하지 않는다
+        if (!(await approveSelfEvalEdit(params.userId, params.year, userProfile.id))) { await markStale(); return; }
         try {
           await createNotification({
             userId: params.userId, type: 'SELF_EVAL_EDIT_APPROVED', category: 'EVALUATION',
@@ -168,7 +170,7 @@ export default function NotificationsPage() {
         setProcessedMap(prev => ({ ...prev, [n.id]: 'APPROVED' }));
         toast.success(`${requester?.name ?? ''}님의 수정 요청을 승인했습니다.`);
       } else {
-        await rejectSelfEvalEdit(params.userId, params.year);
+        if (!(await rejectSelfEvalEdit(params.userId, params.year))) { await markStale(); return; }
         try {
           await createNotification({
             userId: params.userId, type: 'SELF_EVAL_EDIT_REJECTED', category: 'EVALUATION',
@@ -240,8 +242,7 @@ export default function NotificationsPage() {
             let pending = seCache.get(key);
             if (pending === undefined) {
               try {
-                const se = await getSelfEvaluation(params.userId, params.year);
-                pending = !!se?.editRequestPending;
+                pending = await getSelfEvalEditPending(params.userId, params.year);
               } catch { pending = true; }
               seCache.set(key, pending);
             }

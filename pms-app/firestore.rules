@@ -67,22 +67,37 @@ service cloud.firestore {
     //  · HR마스터 지정/해제, CEO 역할 부여: HR마스터·CEO 만 (HR관리자 → 마스터/CEO 자가 승격 차단)
     function isUserManager() { return isHrAdmin() || isHrMaster() || isCeo(); }
     function isTopAdmin()    { return isHrMaster() || isCeo(); }
+    // HR관리자(마스터·CEO 아님)가 다룰 수 있는 사용자 문서인가 — HR마스터 표시가 '없음' 또는 정확히 false, 역할이 CEO 아님.
+    //  ('!= true' 로만 보면 "1"·1 같은 값이 통과해, 값의 참·거짓만 보는 곳에서 마스터로 인정될 수 있다)
+    function noTopPriv(d) {
+      return d.get('isHrMaster', false) == false && d.get('role', '') != 'CEO';
+    }
     match /users/{uid} {
       // 본인 문서 단건 조회는 직원 정보가 아직 없거나 비활성이어도 허용(로그인 직후 상태 판정·초대 수락 흐름)
       allow get: if isSignedIn() && request.auth.uid == uid;
       allow read: if isAuthenticated();
+      //  · HR 권한(관리자·마스터·최고관리자 조회) 부여·해제는 HR마스터·CEO 만(화면 정책과 동일).
+      //    HR관리자는 HR 권한이 없는 일반 사용자만 만들 수 있다.
       allow create: if isUserManager() && (
-        isTopAdmin() ||
-        (request.resource.data.get('isHrMaster', false) != true && request.resource.data.get('role', '') != 'CEO')
+        isTopAdmin() || (
+          noTopPriv(request.resource.data) &&
+          request.resource.data.get('isHrAdmin', false) == false &&
+          request.resource.data.get('isCeoViewer', false) == false &&
+          request.resource.data.get('role', '') != 'HR_ADMIN'
+        )
       );
       //  · HR마스터·CEO 의 계정은 HR마스터·CEO 만 수정·삭제 (HR관리자가 상위 계정을 비활성화·강등·삭제하는 것 차단)
+      //  · HR관리자는 HR 권한 표시를 바꿀 수 없고(기존 값 그대로), 활성화 이력(wasActivated)을 지울 수 없다
+      //    (실사용자 문서를 '초대 대기'처럼 꾸며 계정 연결로 비밀번호를 초기화하는 것 차단 — 서버도 따로 확인)
       allow update: if (
         isUserManager() && (
           isTopAdmin() || (
-            resource.data.get('isHrMaster', false) != true &&
-            resource.data.get('role', '') != 'CEO' &&
-            request.resource.data.get('isHrMaster', false) != true &&
-            request.resource.data.get('role', '') != 'CEO'
+            noTopPriv(resource.data) &&
+            noTopPriv(request.resource.data) &&
+            request.resource.data.get('isHrAdmin', false) == resource.data.get('isHrAdmin', false) &&
+            request.resource.data.get('isCeoViewer', false) == resource.data.get('isCeoViewer', false) &&
+            (request.resource.data.get('role', '') != 'HR_ADMIN' || resource.data.get('role', '') == 'HR_ADMIN') &&
+            (resource.data.get('wasActivated', false) != true || request.resource.data.get('wasActivated', false) == true)
           )
         )
       ) || (
@@ -93,8 +108,10 @@ service cloud.firestore {
         (request.resource.data.get('mustChangePassword', false) == resource.data.get('mustChangePassword', false)
           || request.resource.data.get('mustChangePassword', false) == false)
       );
-      allow delete: if isTopAdmin() || (isUserManager()
-        && resource.data.get('isHrMaster', false) != true && resource.data.get('role', '') != 'CEO');
+      //  · 삭제는 HR마스터·CEO 만. 화면의 사용자 삭제는 서버(/api/admin/delete-user, HR마스터 전용 — 백업·목표 이관 포함)로만
+      //    이뤄지므로 직접 삭제를 열어 둘 이유가 없다. 열어 두면 HR관리자가 실사용자 문서를 백업 없이 지우거나,
+      //    지운 뒤 같은 이메일로 다시 등록해 그 계정을 가로채는 발판이 된다.
+      allow delete: if isTopAdmin();
     }
 
     // 조직
@@ -493,9 +510,10 @@ service cloud.firestore {
       allow list: if isHrAdmin() || isHrMaster() || isCeo();
       // 최고관리자(CEO) 역할 초대장은 HR 마스터·CEO 만 — 서버가 초대장의 역할을 그대로 부여하므로,
       //   HR 관리자가 CEO 초대장을 만들어 스스로 수락하는 권한 상승 경로를 차단.
-      allow create: if isTopAdmin() || (isHrAdmin() && request.resource.data.get('role', '') != 'CEO');
+      //   옛 역할값 'HR_ADMIN'(HR 관리자 권한으로 인정됨)도 같은 이유로 HR 마스터·CEO 만 — HR 권한 부여는 마스터 몫.
+      allow create: if isTopAdmin() || (isHrAdmin() && !(request.resource.data.get('role', '') in ['CEO', 'HR_ADMIN']));
       // 수락 마무리(usedAt/userId 갱신)는 서버 Admin(/api/invite/finalize)에서 처리 → 클라이언트 update 차단
-      allow update: if isTopAdmin() || (isHrAdmin() && request.resource.data.get('role', '') != 'CEO');
+      allow update: if isTopAdmin() || (isHrAdmin() && !(request.resource.data.get('role', '') in ['CEO', 'HR_ADMIN']));
     }
 
     // 알림
@@ -511,7 +529,7 @@ service cloud.firestore {
       allow create: if isAuthenticated()
         && request.resource.data.userId is string
         && (!(request.resource.data.get('type', '') in ['EVALUATION_PUBLISHED', 'MENTORING_EDIT_APPROVED', 'MENTORING_EDIT_REJECTED',
-              'SELF_EVAL_EDIT_APPROVED', 'SELF_EVAL_EDIT_REJECTED', 'SECURITY_READ_ANOMALY', 'BACKUP_FAILED'])
+              'SELF_EVAL_EDIT_APPROVED', 'SELF_EVAL_EDIT_REJECTED', 'SECURITY_READ_ANOMALY', 'SECURITY_PRIVILEGE_CHANGE', 'BACKUP_FAILED'])
             || isHrAdmin() || isHrMaster() || isCeo())
         && request.resource.data.get('title', '').size() <= 300
         && request.resource.data.get('message', '').size() <= 3000
@@ -591,9 +609,14 @@ service cloud.firestore {
     }
 
     // 평가 기간 설정 (HR관리자·CEO가 설정, 전체가 읽기)
+    //  · 개인평가결과 공개 여부(isPublished)는 HR마스터·CEO 만 바꿀 수 있다 — 전 직원에게 개인 등급을 여는 스위치
+    //    (화면도 HR마스터 전용). HR관리자는 기간(시작·종료일)만, 공개 여부는 기존 값 그대로 저장.
     match /evaluationPeriods/{docId} {
       allow read: if isAuthenticated();
-      allow write: if isHrAdmin() || isCeo();
+      allow create: if isTopAdmin() || (isHrAdmin() && request.resource.data.get('isPublished', false) == false);
+      allow update: if isTopAdmin() || (isHrAdmin()
+        && request.resource.data.get('isPublished', false) == resource.data.get('isPublished', false));
+      allow delete: if isTopAdmin();
     }
 
     // 육성면담서 (docId = userId_year) — read 잠금 (옵션 E Phase 3):
@@ -640,7 +663,11 @@ service cloud.firestore {
     // 시스템 설정 (전체 읽기, HR관리자만 쓰기)
     match /systemSettings/{docId} {
       allow read: if isAuthenticated();
-      allow write: if isHrAdmin();
+      //  확정(잠금)된 연도를 다시 푸는 것은 HR마스터만(화면 정책과 동일) — HR관리자는 잠금 추가와 그 외 설정만.
+      allow create: if isHrAdmin();
+      allow update: if isHrMaster() || (isHrAdmin()
+        && request.resource.data.get('lockedYears', []).hasAll(resource.data.get('lockedYears', [])));
+      allow delete: if isHrMaster();
     }
 
     // 연도별 조직 스냅샷 (경량 B — 확정 시점 조직 트리 보존, 과거 연도 조직명 표시용)

@@ -107,7 +107,7 @@ export async function POST(req: NextRequest) {
       actorId = decoded.uid;
       const userDoc = await db.collection('users').doc(decoded.uid).get();
       const userData = userDoc.data();
-      if (!userData?.isHrMaster) {
+      if (!userData || userData.isActive === false || userData.isHrMaster !== true) {
         return NextResponse.json({ error: 'forbidden: HR master required' }, { status: 403 });
       }
       actorName = userData.name ?? decoded.email ?? '알 수 없음';

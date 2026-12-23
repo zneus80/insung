@@ -346,7 +346,8 @@ function TeamLeadEvalView() {
     } finally { setLoading(false); }
   }
 
-  useEffect(() => { load(); }, [userProfile]);
+  // 연도가 바뀌면(연도 전환) 다시 조회 — 화면은 이전 연도인데 제출은 새 연도로 들어가는 어긋남 방지
+  useEffect(() => { load(); }, [userProfile, year]);
 
   // 목표 상세 → 뒤로 가기로 돌아왔을 때 — 해당 멤버 행 자동 펼침
   useEffect(() => {

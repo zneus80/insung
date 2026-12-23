@@ -13,8 +13,10 @@ export const dynamic = 'force-dynamic';
  *   recomputeOrgTree     { orgId }                   조직과 산하 조직 소속 전원 재계산
  *   migrateYear          { userId, newOrgId, year }  당해년도 평가 문서를 새 조직으로 이전
  *   seed                 { year }                    평가 대상자 등록(없는 사람만 미시작 문서 생성)
- *   resolveSelfEvalEdit  { userId, year, approve }   자기평가 수정요청 허가/거절
- * 응답에는 건수만 담는다(평가 내용·등급 없음).
+ *   selfEvalEditPending  { userId, year }            자기평가 수정요청이 아직 대기 중인지(true/false 만)
+ *   resolveSelfEvalEdit  { userId, year, approve }   자기평가 수정요청 허가/거절(대기 중일 때만 처리)
+ *   orgRefCounts         { orgId }                   조직을 참조하는 문서 수(조직 삭제 시 보관/삭제 판단용)
+ * 응답에는 건수·상태만 담는다(평가 내용·등급 없음).
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -174,25 +176,62 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ created, skipped });
     }
 
+    // 자기평가 수정요청이 아직 대기 중인가 — HR관리자(마스터 아님)는 자기평가를 읽을 수 없으므로 여부만 알려 준다
+    if (op === 'selfEvalEditPending') {
+      const userId = str(body.userId); const year = yearOf(body.year);
+      if (!userId || year === null) return NextResponse.json({ error: 'bad request' }, { status: 400 });
+      const se = await db.collection('selfEvaluations').doc(`${userId}_${year}`).get();
+      return NextResponse.json({ pending: se.exists && se.data()?.editRequestPending === true });
+    }
+
+    // 조직을 참조하는 문서 수 — 화면(호출자) 권한으로는 일부 컬렉션을 읽지 못해 0 으로 보이므로 서버에서 센다
+    if (op === 'orgRefCounts') {
+      const orgId = str(body.orgId);
+      if (!orgId) return NextResponse.json({ error: 'bad request' }, { status: 400 });
+      const count = async (col: string, field = 'organizationId') =>
+        (await db.collection(col).where(field, '==', orgId).count().get()).data().count;
+      const [goals, weeklyTasks, annualGoals, orgEvaluations, users, childOrgs, individualEvals, selfEvals,
+        mentoringForms, yearEndEvals, oneOnOnes, orgGradeHistories, divisionGradeQuotas] = await Promise.all([
+        count('goals'), count('weeklyTasks'), count('annualGoals'), count('orgEvaluations'), count('users'),
+        count('organizations', 'parentId'), count('individualEvaluations'), count('selfEvaluations'),
+        count('mentoringForms'), count('yearEndEvals'), count('oneOnOnes'), count('orgGradeHistories'),
+        count('divisionGradeQuotas'),
+      ]);
+      return NextResponse.json({
+        goals, weeklyTasks, annualGoals, orgEvaluations, users, childOrgs, individualEvals, selfEvals,
+        mentoringForms, yearEndEvals, oneOnOnes, orgGradeHistories, divisionGradeQuotas,
+      });
+    }
+
     if (op === 'resolveSelfEvalEdit') {
       const userId = str(body.userId); const year = yearOf(body.year);
       if (!userId || year === null || typeof body.approve !== 'boolean') return NextResponse.json({ error: 'bad request' }, { status: 400 });
+      const approve: boolean = body.approve;
       const seRef = db.collection('selfEvaluations').doc(`${userId}_${year}`);
-      const se = await seRef.get();
-      if (!se.exists) return NextResponse.json({ error: 'not found' }, { status: 404 });
-      if (!body.approve) {
-        await seRef.update({
-          editRequestPending: false, editRequestReason: FieldValue.delete(), editRequestedAt: FieldValue.delete(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-        return NextResponse.json({ ok: true });
-      }
-      await seRef.update({
-        status: 'DRAFT', editRequestPending: false,
-        editRequestReason: FieldValue.delete(), editRequestedAt: FieldValue.delete(),
-        editRequestApprovedBy: uid, editRequestApprovedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
+      // 대기 중인 요청만 처리 — 이미 처리됐거나 본인이 회수한 요청을 다시 승인해 제출된 자기평가가 풀리는 일을 막는다.
+      //  확인과 변경을 한 트랜잭션으로 묶어, 두 사람이 동시에 눌러도 한 번만 처리된다.
+      const outcome = await db.runTransaction(async tx => {
+        const se = await tx.get(seRef);
+        if (!se.exists) return 'not-found' as const;
+        if (se.data()?.editRequestPending !== true) return 'not-pending' as const;
+        if (!approve) {
+          tx.update(seRef, {
+            editRequestPending: false, editRequestReason: FieldValue.delete(), editRequestedAt: FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        } else {
+          tx.update(seRef, {
+            status: 'DRAFT', editRequestPending: false,
+            editRequestReason: FieldValue.delete(), editRequestedAt: FieldValue.delete(),
+            editRequestApprovedBy: uid, editRequestApprovedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+        return 'done' as const;
       });
+      if (outcome === 'not-found') return NextResponse.json({ error: 'not found' }, { status: 404 });
+      if (outcome === 'not-pending') return NextResponse.json({ ok: false, reason: 'not-pending' });
+      if (!approve) return NextResponse.json({ ok: true });
       // 자기평가가 작성 중으로 돌아가므로, 아직 자기평가 단계에 머문 개인평가는 미시작으로 복귀(팀장 검토 이후면 그대로)
       const ieSnap = await db.collection('individualEvaluations').where('userId', '==', userId).where('cycleYear', '==', year).get();
       const ie = ieSnap.docs[0];

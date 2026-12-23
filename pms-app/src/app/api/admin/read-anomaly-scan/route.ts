@@ -11,6 +11,9 @@ export const dynamic = 'force-dynamic';
  *       그 경우에도 누가/무엇을 읽었는지는 감사 로그에 남아 사후 추적은 가능하다.
  *       실시간 차단이 필요하면 API 프록시(SECURITY_TODO 옵션 E) 적용 필요.
  *
+ * 같은 주기로 '권한 변경 감시'도 함께 돈다(lib/privilege-watch) — 사용자 역할·HR 권한·조직 책임자 등이
+ * 바뀌면 HR 마스터에게 알림. 대량 조회 탐지와는 독립적으로 실행되어 한쪽이 실패해도 다른 쪽은 진행된다.
+ *
  * 인증:
  *  - Authorization: Bearer <Firebase ID Token> (HR 마스터) — 수동 실행/테스트
  *  - Authorization: Bearer <Cloud Scheduler OIDC Token> — 주기 실행
@@ -22,6 +25,7 @@ export const dynamic = 'force-dynamic';
  */
 
 import { verifySchedulerOidc } from '@/lib/scheduler-auth';
+import { scanPrivilegeChanges } from '@/lib/privilege-watch';
 import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, Firestore, FieldValue } from 'firebase-admin/firestore';
@@ -233,7 +237,7 @@ export async function POST(req: NextRequest) {
       const decoded = await auth.verifyIdToken(token);
       const userDoc = await db.collection('users').doc(decoded.uid).get();
       const userData = userDoc.data();
-      if (!userData?.isHrMaster) {
+      if (!userData || userData.isActive === false || userData.isHrMaster !== true) {
         return NextResponse.json({ error: 'forbidden: HR master required' }, { status: 403 });
       }
       isHrMasterCaller = true;
@@ -256,6 +260,16 @@ export async function POST(req: NextRequest) {
     // report=1: 현황 조회 전용 — 알림/감사로그/상태 기록을 남기지 않음 (수동 '지금 스캔')
     const report = isHrMasterCaller && url.searchParams.get('report') === '1';
     const dryRun = report || (isHrMasterCaller && url.searchParams.get('dryRun') === '1');
+
+    // 0) 권한 변경 감시 — 로그 조회(외부 API)보다 먼저, 실패해도 아래 대량 조회 탐지는 계속한다
+    let privilegeWatch: { baseline?: boolean; changeCount?: number; changes?: string[]; notified?: number; error?: boolean } = {};
+    try {
+      const r = await scanPrivilegeChanges(db, { dryRun });
+      privilegeWatch = { baseline: r.baseline, changeCount: r.changes.length, changes: r.changes.slice(0, 50), notified: r.notified };
+    } catch (e: any) {
+      console.error('[privilege-watch] 실패:', e?.message, e?.stack);
+      privilegeWatch = { error: true };
+    }
 
     // 1) 로그 조회
     const logToken = await getLoggingAccessToken();
@@ -308,6 +322,10 @@ export async function POST(req: NextRequest) {
       alerted,
       suppressed,
       actorName,
+      // 권한 변경 감시 결과 — 변경 내역(문장)은 HR 마스터 수동 호출에만 싣는다
+      privilegeWatch: isHrMasterCaller
+        ? privilegeWatch
+        : { baseline: privilegeWatch.baseline, changeCount: privilegeWatch.changeCount, notified: privilegeWatch.notified, error: privilegeWatch.error },
     });
   } catch (e: any) {
     console.error('[read-anomaly-scan] failed:', e?.message, e?.stack);

@@ -303,7 +303,8 @@ export async function deleteOrganization(id: string) {
   const historicalRefs = refs.goals + refs.weeklyTasks + refs.annualGoals + refs.orgEvaluations
     + refs.individualEvals + refs.selfEvals + refs.mentoringForms + refs.yearEndEvals
     + refs.oneOnOnes + refs.orgGradeHistories + refs.divisionGradeQuotas;
-  if (historicalRefs > 0) {
+  // 참조 수를 다 세지 못했으면(incomplete) 참조가 있을 수 있다고 보고 보관한다 — 되돌릴 수 없는 삭제를 피한다.
+  if (historicalRefs > 0 || refs.incomplete) {
     await updateDoc(doc(db, COLLECTIONS.ORGANIZATIONS, id), {
       archivedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -334,15 +335,23 @@ export async function countOrgReferences(orgId: string): Promise<{
   oneOnOnes: number;
   orgGradeHistories: number;
   divisionGradeQuotas: number;
+  incomplete?: boolean;     // 일부 컬렉션을 세지 못함 — 0 으로 보여도 참조가 없다고 단정할 수 없다
 }> {
-  // 컬렉션별 권한 규칙이 달라(예: oneOnOnes 는 당사자만 list 가능) 일부 쿼리가
-  // permission-denied 로 거부될 수 있다. 한 컬렉션이 막혀도 전체 카운트가 실패하지 않도록
-  // 쿼리별로 안전하게 size 를 집계(거부/오류 시 0). 조직 삭제 가드는 users/childOrgs 가 핵심.
+  // 서버에서 센다 — 화면(호출자) 권한으로는 평가·1on1 등 일부 컬렉션을 읽지 못해 0 으로 집계되고,
+  // 그 결과 참조가 남은 조직이 '보관'이 아니라 완전 삭제될 수 있었다(HR관리자·1on1).
+  try {
+    return await callEvalMaintenance({ op: 'orgRefCounts', orgId });
+  } catch (err) {
+    console.warn('[countOrgReferences] 서버 집계 실패 — 화면 권한으로 다시 셉니다:', err);
+  }
+  // 서버 호출 실패 시 대체 경로: 쿼리별로 세되, 거부·오류가 하나라도 있으면 incomplete 로 표시한다.
+  let incomplete = false;
   const safeCount = async (col: string): Promise<number> => {
     try {
       const field = col === COLLECTIONS.ORGANIZATIONS ? 'parentId' : 'organizationId';
       return (await getDocs(query(collection(db, col), where(field, '==', orgId)))).size;
     } catch {
+      incomplete = true;
       return 0;
     }
   };
@@ -377,6 +386,7 @@ export async function countOrgReferences(orgId: string): Promise<{
     oneOnOnes,
     orgGradeHistories,
     divisionGradeQuotas,
+    incomplete,
   };
 }
 
@@ -1353,10 +1363,12 @@ export async function withdrawLeadOpinion(ie: IndividualEvaluation) {
   });
   // D-3: 등급 회수 audit (이전 등급이 있었을 때만)
   if (ie.leadGrade) {
+    // 행위자는 실제 로그인 사용자 — 규칙이 actorId == 본인만 허용(다른 사람 id 를 넣으면 기록이 거부된다)
+    const actorId = auth.currentUser?.uid ?? ie.leadSubmittedBy ?? 'unknown';
     createAuditLog({
       action: 'EVAL_GRADE_CHANGE',
-      actorId: ie.leadSubmittedBy ?? 'unknown',
-      actorName: ie.leadSubmittedBy ?? 'unknown',
+      actorId,
+      actorName: actorId,
       targetId: ie.userId,
       targetName: '',
       details: `${ie.cycleYear}년 평가 / 팀장 의견 회수 (leadGrade: ${ie.leadGrade} → ∅)`,
@@ -1381,10 +1393,11 @@ export async function withdrawHqOpinion(ie: IndividualEvaluation) {
     updatedAt: serverTimestamp(),
   });
   if (ie.hqGrade) {
+    const actorId = auth.currentUser?.uid ?? ie.hqReviewedBy ?? 'unknown';
     createAuditLog({
       action: 'EVAL_GRADE_CHANGE',
-      actorId: ie.hqReviewedBy ?? 'unknown',
-      actorName: ie.hqReviewedBy ?? 'unknown',
+      actorId,
+      actorName: actorId,
       targetId: ie.userId,
       targetName: '',
       details: `${ie.cycleYear}년 평가 / 본부장 의견 회수 (hqGrade: ${ie.hqGrade} → ∅)`,
@@ -1419,13 +1432,16 @@ export async function clearExecConfirmation(ie: IndividualEvaluation) {
     updatedAt: serverTimestamp(),
   });
   if (ie.execGrade) {
+    // 무효화는 확정한 임원이 아니라 HR(쿼터 재조정)이 수행한다 — 행위자는 실제 로그인 사용자여야 기록된다.
+    //  (기존: 확정 임원 id 를 행위자로 넣어 규칙에서 거부 → 무효화 기록이 남지 않았음)
+    const actorId = auth.currentUser?.uid ?? 'unknown';
     createAuditLog({
       action: 'EVAL_GRADE_CHANGE',
-      actorId: ie.execConfirmedBy ?? 'unknown',
-      actorName: ie.execConfirmedBy ?? 'unknown',
+      actorId,
+      actorName: actorId,
       targetId: ie.userId,
       targetName: '',
-      details: `${ie.cycleYear}년 평가 / 임원 확정 무효화 (execGrade: ${ie.execGrade} → ∅)`,
+      details: `${ie.cycleYear}년 평가 / 임원 확정 무효화 (execGrade: ${ie.execGrade} → ∅${ie.execConfirmedBy ? `, 확정자 ${ie.execConfirmedBy}` : ''})`,
     }).catch(err => console.warn('[D-3 audit] clearExecConfirmation 실패:', err));
   }
 }
@@ -2056,14 +2072,26 @@ export async function withdrawSelfEvalEditRequest(userId: string, year: number) 
 }
 
 /** HR → 개인: 수정 허가 → 자기평가를 DRAFT 로 되돌림, 요청 필드 초기화 */
-export async function approveSelfEvalEdit(userId: string, year: number, _hrUserId: string) {
-  // 서버 수행 — 자기평가를 작성 중으로 되돌리고, 자기평가 단계에 머문 개인평가는 미시작으로 복귀
-  await callEvalMaintenance({ op: 'resolveSelfEvalEdit', userId, year, approve: true });
+export async function approveSelfEvalEdit(userId: string, year: number, _hrUserId: string): Promise<boolean> {
+  // 서버 수행 — 자기평가를 작성 중으로 되돌리고, 자기평가 단계에 머문 개인평가는 미시작으로 복귀.
+  // 반환: 처리됨(true) / 이미 처리됐거나 회수된 요청(false)
+  const res = await callEvalMaintenance<{ ok: boolean }>({ op: 'resolveSelfEvalEdit', userId, year, approve: true });
+  return res.ok !== false;
 }
 
-/** HR → 개인: 수정 거절 → SUBMITTED 유지, 요청 필드만 초기화 */
-export async function rejectSelfEvalEdit(userId: string, year: number) {
-  await callEvalMaintenance({ op: 'resolveSelfEvalEdit', userId, year, approve: false });
+/** HR → 개인: 수정 거절 → SUBMITTED 유지, 요청 필드만 초기화. 반환: 처리됨(true) / 이미 처리된 요청(false) */
+export async function rejectSelfEvalEdit(userId: string, year: number): Promise<boolean> {
+  const res = await callEvalMaintenance<{ ok: boolean }>({ op: 'resolveSelfEvalEdit', userId, year, approve: false });
+  return res.ok !== false;
+}
+
+/**
+ * 자기평가 수정요청이 아직 대기 중인지 — HR 처리 화면용.
+ * HR관리자(마스터 아님)는 자기평가 내용을 읽을 수 없으므로(§6-1) 서버가 대기 여부만 알려 준다.
+ */
+export async function getSelfEvalEditPending(userId: string, year: number): Promise<boolean> {
+  const res = await callEvalMaintenance<{ pending: boolean }>({ op: 'selfEvalEditPending', userId, year });
+  return res.pending === true;
 }
 
 /** HR 관리자 (isHrAdmin === true) 목록 */

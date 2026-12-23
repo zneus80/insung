@@ -689,6 +689,7 @@ export type AuditLogAction =
   | 'USER_DELETE'        // 사용자 삭제
   | 'EVAL_GRADE_CHANGE'  // 평가 등급 변경 — 핵심 확정 이벤트 (D-3)
   | 'READ_ANOMALY_DETECTED'  // 평가 데이터 대량 read 이상 탐지
+  | 'PRIVILEGE_CHANGE_DETECTED'  // 사용자 역할·HR 권한·조직 책임자 변경 감지 (자동 스캔)
   | 'AI_EVAL_SUMMARY'    // AI 성과 요약·순위 생성 (인사평가 데이터 AI 처리)
   | 'AI_EVAL_CRITERIA_UPDATE'  // AI 평가기준 수정 (HR마스터)
   | 'YEAR_LOCK'          // 연도 확정(읽기 전용 전환)
@@ -790,6 +791,7 @@ export type NotificationType =
   | 'EVAL_REVISE_REQUESTED'     // 부문 임원이 본부 확정에 대해 수정요청 → 본부 임원
   | 'MENTORING_SUBMITTED'       // 육성면담서 제출 → 상위 검토자
   | 'SECURITY_READ_ANOMALY'     // 평가 데이터 대량 read 이상 탐지 → HR 마스터
+  | 'SECURITY_PRIVILEGE_CHANGE' // 사용자 역할·HR 권한·조직 책임자 변경 감지 → HR 마스터
   | 'BACKUP_FAILED';            // 백업 실패 → HR 마스터
 
 export type NotificationCategory = 'GOAL' | 'WEEKLY_TASK' | 'ONEONONE' | 'EVALUATION' | 'MENTORING' | 'SECURITY';

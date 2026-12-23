@@ -70,32 +70,60 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: '만료된 초대입니다. HR 관리자에게 재발송을 요청하세요.' }, { status: 410 });
     }
 
-    // 3) placeholder 가 '활성화됐다가 비활성화된' 계정이면 거부(관리자가 막은 계정의 재가입 방지)
-    const placeholderId: string | undefined = inv.userId || undefined;
+    // 3) placeholder 확인 — 초대장이 가리키는 문서가 '진짜 초대 대기 문서'일 때만 뒤에서 정리(삭제)한다.
+    //    초대장의 userId 는 HR 관리자가 적는 값이라 그대로 믿으면, 남의 사용자 문서(HR 마스터 포함)를 가리키는
+    //    초대장으로 그 문서를 지울 수 있다. 문서 상태와 로그인 계정 유무를 서버에서 직접 확인한다.
+    const placeholderId: string | undefined =
+      typeof inv.userId === 'string' && inv.userId && inv.userId.length <= 128 && !inv.userId.includes('/') ? inv.userId : undefined;
+    let deletePlaceholder = false;
     if (placeholderId && placeholderId !== uid) {
       const ph = await db.collection('users').doc(placeholderId).get();
-      if (ph.exists && ph.data()?.wasActivated === true && ph.data()?.isActive === false) {
-        return NextResponse.json({ error: '관리자가 비활성화한 계정입니다. HR 관리자에게 문의하세요.' }, { status: 403 });
+      if (ph.exists) {
+        const p = ph.data() ?? {};
+        // '활성화됐다가 비활성화된' 계정이면 거부(관리자가 막은 계정의 재가입 방지)
+        if (p.wasActivated === true && p.isActive === false) {
+          return NextResponse.json({ error: '관리자가 비활성화한 계정입니다. HR 관리자에게 문의하세요.' }, { status: 403 });
+        }
+        let hasAuthAccount = false;
+        try {
+          await getAuth(adminApp()).getUser(placeholderId);
+          hasAuthAccount = true;
+        } catch (e: any) {
+          if (e?.code !== 'auth/user-not-found' && e?.code !== 'auth/invalid-uid') throw e;
+        }
+        const phEmail = String(p.email ?? '').trim().toLowerCase();
+        // 활성 사용자·활성화 이력·로그인 계정이 있는 문서, 다른 사람(이메일 불일치)의 문서는 초대 대기 문서가 아니다
+        if (p.isActive === true || p.wasActivated === true || hasAuthAccount || (phEmail && phEmail !== invEmail)) {
+          return NextResponse.json({ error: '초대 정보가 올바르지 않습니다. HR 관리자에게 초대 재발송을 요청하세요.' }, { status: 409 });
+        }
+        deletePlaceholder = true;
       }
     }
 
     // 4) 본인 users 문서 생성 — 역할·조직은 초대장(HR 이 작성) 값만 사용. 클라이언트 입력은 일절 쓰지 않는다.
     if (!inv.role) return NextResponse.json({ error: '초대 정보에 역할이 없습니다. HR 관리자에게 문의하세요.' }, { status: 400 });
-    await db.collection('users').doc(uid).set({
-      email: inv.email,
-      name: inv.name ?? '',
-      role: inv.role,
-      organizationId: inv.organizationId ?? '',
-      position: inv.position ?? '',
-      isActive: true,
-      wasActivated: true,
-      passwordChangedAt: FieldValue.serverTimestamp(),
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    });
+    //    이미 활성 사용자로 등록된 계정이면 문서를 다시 쓰지 않는다 — 초대장 값으로 덮어쓰면 HR 권한·입사일 등
+    //    기존 정보가 사라진다(자기 이메일로 온 초대를 수락하게 해 HR 마스터 권한을 지우는 것도 차단).
+    //    이전 시도가 문서 생성 직후 끊긴 재시도일 수 있으므로 아래 정리(placeholder 삭제·사용처리)는 계속한다.
+    const mine = await db.collection('users').doc(uid).get();
+    const alreadyRegistered = mine.exists && mine.data()?.isActive === true;
+    if (!alreadyRegistered) {
+      await db.collection('users').doc(uid).set({
+        email: inv.email,
+        name: inv.name ?? '',
+        role: inv.role,
+        organizationId: inv.organizationId ?? '',
+        position: inv.position ?? '',
+        isActive: true,
+        wasActivated: true,
+        passwordChangedAt: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
 
-    // 5) placeholder users 문서 삭제 (있고 신규 uid 와 다를 때)
-    if (placeholderId && placeholderId !== uid) {
+    // 5) placeholder users 문서 삭제 (위에서 초대 대기 문서로 확인된 경우만)
+    if (deletePlaceholder && placeholderId) {
       try { await db.collection('users').doc(placeholderId).delete(); }
       catch (e) { console.error('[invite/finalize] placeholder 삭제 실패:', e); }
     }
