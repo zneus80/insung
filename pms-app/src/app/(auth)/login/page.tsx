@@ -25,6 +25,8 @@ export default function LoginPage() {
   const [resetLoading, setResetLoading] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [autoLoggedOut, setAutoLoggedOut] = useState(false);
+  // 로그인 실패가 반복되어 로그인 서비스가 시도를 잠시 막은 상태 — 비밀번호가 맞아도 거절되므로 따로 안내한다.
+  const [tooManyAttempts, setTooManyAttempts] = useState(false);
   // 이메일 저장 — 이 브라우저에만 보관(비밀번호는 저장하지 않는다). 체크를 풀고 로그인하면 지워진다.
   const [rememberEmail, setRememberEmail] = useState(false);
   useEffect(() => {
@@ -59,6 +61,7 @@ export default function LoginPage() {
     e.preventDefault();
     if (!email || !password) return;
     setEmailLoading(true);
+    setTooManyAttempts(false);
     try {
       // 표시범위 토글 — 비밀번호 끝의 '-k'/'-r' 접미사. HR마스터만 유효, 화면 표시 없음.
       // ★ 정상 로그인을 절대 방해하지 않도록: 입력 그대로 먼저 시도하고, 실패 + 접미사가 있을 때만 접미사를 떼고 재시도.
@@ -110,6 +113,11 @@ export default function LoginPage() {
       const code = err?.code ?? '';
       if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
         toast.error('이메일 또는 비밀번호가 올바르지 않습니다.');
+      } else if (code === 'auth/too-many-requests') {
+        // 실패가 반복되면 로그인 서비스가 한동안 시도 자체를 거절한다(비밀번호가 맞아도 실패).
+        //  일반 실패 문구로는 원인을 알 수 없어 계속 재시도하게 되므로, 화면에 남는 안내로 따로 보여 준다.
+        setTooManyAttempts(true);
+        toast.error('로그인 시도가 여러 번 실패해 잠시 잠겼습니다.');
       } else {
         toast.error('로그인에 실패했습니다.');
       }
@@ -131,6 +139,8 @@ export default function LoginPage() {
       const code = err?.code ?? '';
       if (code === 'auth/user-not-found') {
         toast.error('등록되지 않은 이메일입니다.');
+      } else if (code === 'auth/too-many-requests') {
+        toast.error('요청이 너무 많아 잠시 막혔습니다. 잠시 후 다시 시도해 주세요.');
       } else {
         toast.error('메일 발송에 실패했습니다.');
       }
@@ -163,6 +173,19 @@ export default function LoginPage() {
         {autoLoggedOut && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-center text-xs text-amber-700">
             장시간 사용이 없어 자동으로 로그아웃되었습니다.<br />다시 로그인해 주세요.
+          </div>
+        )}
+
+        {/* 로그인 잠김 안내 — 실패가 반복되어 시도가 잠시 막힌 경우. 다음 로그인 시도 때 지운다. */}
+        {tooManyAttempts && (
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs leading-relaxed text-red-700">
+            <p className="font-semibold">로그인 시도가 여러 번 실패해 잠시 잠겼습니다.</p>
+            <p className="mt-1">
+              지금은 비밀번호가 맞아도 로그인되지 않습니다. 계속 시도하지 말고 잠시 후 다시 로그인해 주세요.
+            </p>
+            <p className="mt-1">
+              기다리기 어려우면 아래 &lsquo;비밀번호를 잊으셨나요?&rsquo;로 재설정 메일을 받아 새 비밀번호를 설정해 보세요.
+            </p>
           </div>
         )}
 
