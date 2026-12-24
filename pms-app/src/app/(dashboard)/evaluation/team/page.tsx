@@ -448,7 +448,10 @@ function TeamLeadEvalView() {
     } finally { setSaving(null); }
   }
 
-  async function handleWithdrawOpinion(memberId: string) {
+  // opts.releaseGrade — 선택된(제출해 둔) 등급 버튼을 한 번 더 눌러 해제할 때(2026-12-24, 임원 화면의 배정 해제와 같은 동작).
+  //  서버 처리는 '추천 회수'와 똑같다(등급·의견 기록이 지워지고 이전 단계로 돌아간다). 다만 방금까지 적혀 있던 의견은
+  //  입력란에 남겨, 다른 등급을 골라 바로 다시 제출할 수 있게 한다(입력란에만 남는다 — 다시 제출해야 저장된다).
+  async function handleWithdrawOpinion(memberId: string, opts?: { releaseGrade?: EvaluationGrade }) {
     if (!userProfile) return;
     if (locked) { toast.error(`${year}년은 확정된 연도입니다. 회수가 불가합니다.`); return; }
     const ie = indivEvals[memberId];
@@ -457,22 +460,34 @@ function TeamLeadEvalView() {
     const isHQ2nd = isHQHead && member?.role === 'MEMBER';
 
     const myTitle = userProfile.position || '본부장';
+    const releasing = opts?.releaseGrade;
+    const keptComment = releasing ? (opinions[memberId]?.comment ?? '') : '';
     if (!confirm(
-      isHQ2nd
-        ? `${myTitle} 2차 의견을 회수합니다. 회수 후 다시 수정·제출이 가능합니다. 계속하시겠습니까?`
-        : '평가 의견을 회수합니다. 회수 시 평가 대상자가 자기평가를 다시 회수·수정할 수 있는 상태로 돌아갑니다. 계속하시겠습니까?',
+      releasing
+        ? `${member?.name ?? ''}님의 ${releasing}등급 추천을 해제할까요?\n\n`
+          + (isHQ2nd
+            ? `제출한 ${myTitle} 2차 추천이 회수되며, 다시 선택해 제출할 수 있습니다.`
+            : '제출한 추천이 회수되며, 평가 대상자가 자기평가를 다시 회수·수정할 수 있는 상태로 돌아갑니다.')
+          + '\n작성한 의견은 입력란에 남습니다. (다시 제출해야 저장됩니다)'
+        : isHQ2nd
+          ? `${myTitle} 2차 의견을 회수합니다. 회수 후 다시 수정·제출이 가능합니다. 계속하시겠습니까?`
+          : '평가 의견을 회수합니다. 회수 시 평가 대상자가 자기평가를 다시 회수·수정할 수 있는 상태로 돌아갑니다. 계속하시겠습니까?',
     )) return;
 
     setSaving(memberId);
     try {
       if (isHQ2nd) {
         await withdrawEvalOpinion(memberId, year, 'HQ');
-        toast.success(`${myTitle} 2차 의견을 회수했습니다.`);
+        toast.success(releasing ? `${member?.name ?? ''} 등급 추천을 해제했습니다.` : `${myTitle} 2차 의견을 회수했습니다.`);
       } else {
         await withdrawEvalOpinion(memberId, year, 'LEAD');
-        toast.success('평가 의견을 회수했습니다.');
+        toast.success(releasing ? `${member?.name ?? ''} 등급 추천을 해제했습니다.` : '평가 의견을 회수했습니다.');
       }
       await load();
+      // 등급 버튼으로 해제한 경우 — 적혀 있던 의견을 입력란에 되살린다(서버에는 없다)
+      if (releasing && keptComment) {
+        setOpinions(p => ({ ...p, [memberId]: { grade: '', comment: keptComment } }));
+      }
     } catch (err) {
       console.error('[의견 회수] 실패:', err);
       toast.error(evalWriteMessage(err, '회수에 실패했습니다.'));
@@ -717,6 +732,8 @@ function TeamLeadEvalView() {
                 ? ['EXEC_CONFIRMED', 'PUBLISHED'].includes(ie?.status ?? '')
                 : ['HQ_REVIEWED', 'EXEC_CONFIRMED', 'PUBLISHED'].includes(ie?.status ?? '');
             const alreadySubmittedByMe = isHQ2ndOpinion ? !!ie?.hqReviewedBy : !!ie?.leadSubmittedBy;
+            // 내가 제출해 둔 추천 등급(없으면 '') — 등급 버튼을 다시 눌러 해제할 때 기준
+            const mySubmittedGrade: EvaluationGrade | '' = alreadySubmittedByMe ? ((isHQ2ndOpinion ? ie?.hqGrade : ie?.leadGrade) ?? '') : '';
             const canHQInput = isHQ2ndOpinion ? !!ie?.leadSubmittedBy : true;
             const op = opinions[member.id] ?? { grade: '', comment: '' };
             const leadOp = leadOpinionByMember[member.id];
@@ -778,11 +795,24 @@ function TeamLeadEvalView() {
                       </div>
                     )}
                     <div>
-                      <p className="text-xs text-gray-500 mb-2">등급 선택</p>
+                      <p className="text-xs text-gray-500 mb-2">
+                        등급 선택
+                        {!isReviewed && !locked && ready && <span className="ml-1.5 text-[11px] font-normal text-gray-400">— 선택한 등급을 한 번 더 누르면 해제됩니다</span>}
+                      </p>
                       <div className="flex gap-2">
                         {GRADES.map(g => (
                           <button key={g} disabled={isReviewed || saving === member.id || locked || !ready}
-                            onClick={() => setOpinions(p => ({ ...p, [member.id]: { ...p[member.id], grade: g } }))}
+                            title={op.grade === g ? '한 번 더 누르면 해제' : undefined}
+                            onClick={() => {
+                              if (op.grade === g) {
+                                // 선택된 등급을 다시 누르면 해제(2026-12-24) — 제출해 둔 추천이면 회수하고(확인 창),
+                                //  아직 제출하지 않은 선택이면 제출해 둔 등급(없으면 미선택)으로 되돌린다.
+                                if (mySubmittedGrade === g) { handleWithdrawOpinion(member.id, { releaseGrade: g }); return; }
+                                setOpinions(p => ({ ...p, [member.id]: { ...p[member.id], grade: mySubmittedGrade } }));
+                                return;
+                              }
+                              setOpinions(p => ({ ...p, [member.id]: { ...p[member.id], grade: g } }));
+                            }}
                             className={`w-10 h-10 rounded-lg text-sm font-bold border-2 transition-all ${op.grade === g ? `${GRADE_COLOR[g]} border-current` : 'bg-white border-gray-200 text-gray-400 hover:border-gray-400'} disabled:opacity-50 disabled:cursor-not-allowed`}>
                             {g}
                           </button>
