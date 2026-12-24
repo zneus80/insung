@@ -1244,75 +1244,89 @@ export async function getIndividualEvaluation(userId: string, year: number): Pro
   return mapIndividualEval(d.id, d.data());
 }
 
-export async function upsertIndividualEvaluation(
+// ── 개인평가 쓰기 — 서버 경유(/api/evaluation/grade) ─────────────────────────
+// 등급·의견·확정 기록은 서버만 쓴다(firestore.rules 가 평가자의 직접 쓰기를 막는다).
+// 서버가 '화면이 허용하는 사람·대상·단계'인지 확인한 뒤 기록하고, 감사 로그도 서버가 남긴다.
+
+/** 서버가 평가 쓰기를 거절한 사유 — message 는 사용자에게 그대로 보여 줄 문장 */
+export class EvalWriteError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'EvalWriteError';
+    this.status = status;
+  }
+}
+
+/** 평가 쓰기 실패 시 화면에 띄울 문장 — 서버가 준 사유가 있으면 그것을, 아니면 fallback */
+export function evalWriteMessage(err: unknown, fallback: string): string {
+  return err instanceof EvalWriteError ? err.message : fallback;
+}
+
+async function callEvalWrite<T>(body: Record<string, unknown>): Promise<T> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) throw new EvalWriteError('로그인이 필요합니다.', 401);
+  const idToken = await fbUser.getIdToken();
+  const res = await fetch('/api/evaluation/grade', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const message = res.status === 401
+      ? '로그인이 만료되었습니다. 다시 로그인해 주세요.'
+      : (typeof data?.error === 'string' && data.error ? data.error : '평가 저장에 실패했습니다.');
+    throw new EvalWriteError(message, res.status);
+  }
+  return data as T;
+}
+
+/** 의견 종류 — LEAD: 1차(팀장 의견 칸) / HQ: 2차(본부장 의견 칸) */
+export type EvalOpinionKind = 'LEAD' | 'HQ';
+/** 평가 단위에서의 확정 역할 — SOLE: 단독 확정 / UNIT: 본부 확정(1차) / FINAL: 최종 확정(2차) */
+export type EvalConfirmRole = 'SOLE' | 'UNIT' | 'FINAL';
+
+/** 평가 의견 제출·수정 (팀원평가 화면). kind 는 화면이 판단한 의견 종류 — 서버 판정과 다르면 거절된다. */
+export async function submitEvalOpinion(
   userId: string,
   year: number,
-  data: Partial<IndividualEvaluation>
-) {
-  const existing = await getIndividualEvaluation(userId, year);
-  const safeData = { ...data };
-  if (safeData.leadSubmittedAt) {
-    (safeData as any).leadSubmittedAt = Timestamp.fromDate(safeData.leadSubmittedAt);
-  }
-  if (safeData.hqReviewedAt) {
-    (safeData as any).hqReviewedAt = Timestamp.fromDate(safeData.hqReviewedAt);
-  }
-  if (safeData.execConfirmedAt) {
-    (safeData as any).execConfirmedAt = Timestamp.fromDate(safeData.execConfirmedAt);
-  }
-  if (existing) {
-    // 데이터 힐링: 기존 문서가 organizationId 없이 저장된 경우(과거 버그 영향)
-    //   현재 data 에 organizationId 가 있으면 보강 저장. 한 번 저장된 organizationId 가 있으면 변경하지 않음.
-    const patch: any = { ...safeData, updatedAt: serverTimestamp() };
-    if (!existing.organizationId && safeData.organizationId) {
-      patch.organizationId = safeData.organizationId;
-    }
-    // viewableBy 자동 계산 — 최종 organizationId 기준 (patch 없으면 existing 기준)
-    const finalOrgId = patch.organizationId ?? existing.organizationId;
-    if (finalOrgId) {
-      patch.viewableBy = await computeViewableBy(userId, finalOrgId);
-    }
-    // D-3: 등급 변경 audit — leadGrade/hqGrade/execGrade 중 하나라도 값이 바뀌면 기록
-    const changes: string[] = [];
-    if (safeData.leadGrade !== undefined && safeData.leadGrade !== existing.leadGrade) {
-      changes.push(`leadGrade: ${existing.leadGrade ?? '∅'} → ${safeData.leadGrade ?? '∅'}`);
-    }
-    if (safeData.hqGrade !== undefined && safeData.hqGrade !== existing.hqGrade) {
-      changes.push(`hqGrade: ${existing.hqGrade ?? '∅'} → ${safeData.hqGrade ?? '∅'}`);
-    }
-    if (safeData.execGrade !== undefined && safeData.execGrade !== existing.execGrade) {
-      changes.push(`execGrade: ${existing.execGrade ?? '∅'} → ${safeData.execGrade ?? '∅'}`);
-    }
-    if (changes.length > 0) {
-      // 행위자는 실제 로그인 사용자 — 규칙이 actorId == 본인만 허용(감사 로그 위조 방지)
-      const actorId = auth.currentUser?.uid ?? safeData.execConfirmedBy ?? safeData.hqReviewedBy ?? safeData.leadSubmittedBy ?? 'unknown';
-      createAuditLog({
-        action: 'EVAL_GRADE_CHANGE',
-        actorId,
-        actorName: actorId, // 호출 측에서 name 모름 → 후처리로 lookup 가능 (audit 화면에서 조회)
-        targetId: userId,
-        targetName: '',
-        details: `${year}년 평가 / ${changes.join(', ')}`,
-      }).catch(err => console.warn('[D-3 audit] 실패:', err));
-    }
-    await updateDoc(doc(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS, existing.id), patch);
-  } else {
-    if (!safeData.organizationId) {
-      // organizationId 가 없으면 getIndividualEvaluationsByOrg 쿼리에 잡히지 않아 화면에 표시되지 않음.
-      // 데이터 무결성 보장을 위해 새 문서 생성을 거부.
-      throw new Error('[upsertIndividualEvaluation] organizationId 가 필요합니다. (호출 위치에서 member.organizationId 전달 누락)');
-    }
-    const viewableBy = await computeViewableBy(userId, safeData.organizationId);
-    await addDoc(collection(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS), {
-      userId,
-      cycleYear: year,
-      status: 'NOT_STARTED',
-      ...safeData,
-      viewableBy,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  }
+  input: { kind: EvalOpinionKind; grade: EvaluationGrade; comment: string },
+): Promise<void> {
+  await callEvalWrite({ op: 'opinion', userId, year, ...input });
+}
+
+/** 평가 의견 회수 (팀원평가 화면). 상위 검토·확정이 진행된 뒤에는 서버가 거절한다. */
+export async function withdrawEvalOpinion(userId: string, year: number, kind: EvalOpinionKind): Promise<void> {
+  await callEvalWrite({ op: 'withdrawOpinion', userId, year, kind });
+}
+
+/** 등급 배정 (평가등급확정 화면) — 확정 전까지 수정 가능한 임시 배정 */
+export async function assignEvalGrade(
+  userId: string,
+  year: number,
+  input: { grade: EvaluationGrade; comment: string },
+): Promise<void> {
+  await callEvalWrite({ op: 'assign', userId, year, ...input });
+}
+
+/** 평가 단위 확정 — 평가완료(SOLE)·본부 확정(UNIT)·최종 확정(FINAL). 대상자 전원을 한 번에 처리한다. */
+export async function confirmEvalUnit(
+  unitId: string,
+  year: number,
+  role: EvalConfirmRole,
+): Promise<{ role: EvalConfirmRole; count: number; total: number }> {
+  return callEvalWrite({ op: 'unitConfirm', unitId, year, role });
+}
+
+/** 최종 확정자의 수정요청 — 본부 확정을 풀어 본부 임원이 다시 배정하게 한다 */
+export async function requestEvalRevise(unitId: string, year: number, comment: string): Promise<{ count: number }> {
+  return callEvalWrite({ op: 'revise', unitId, year, comment });
+}
+
+/** 본인 자기평가 제출 표시 — 개인평가 상태를 '자기평가 제출'로 올린다(자기평가 문서가 제출 상태일 때만) */
+export async function markSelfEvalSubmitted(year: number): Promise<void> {
+  await callEvalWrite({ op: 'selfSubmit', year });
 }
 
 export async function getAllIndividualEvaluations(year: number): Promise<IndividualEvaluation[]> {
@@ -1344,65 +1358,6 @@ export async function seedIndividualEvaluations(year: number): Promise<{ created
  */
 export async function migrateCurrentYearEvalOrg(userId: string, newOrgId: string, year: number): Promise<{ updated: number }> {
   return callEvalMaintenance<{ updated: number }>({ op: 'migrateYear', userId, newOrgId, year });
-}
-
-/**
- * 팀장 1차 의견 회수: leadGrade/leadComment/leadSubmittedBy/leadSubmittedAt 제거.
- * 상위 단계(HQ_REVIEWED / EXEC_CONFIRMED / PUBLISHED) 진입 후에는 호출자가 차단할 것.
- * status 는 SELF_SUBMITTED (자기평가 제출 상태) 로 복귀 — 평가 대상자가 자기평가도 회수할 수 있게 한다.
- */
-export async function withdrawLeadOpinion(ie: IndividualEvaluation) {
-  const { deleteField: del } = await import('firebase/firestore');
-  await updateDoc(doc(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS, ie.id), {
-    status: 'SELF_SUBMITTED',
-    leadGrade: del(),
-    leadComment: del(),
-    leadSubmittedBy: del(),
-    leadSubmittedAt: del(),
-    updatedAt: serverTimestamp(),
-  });
-  // D-3: 등급 회수 audit (이전 등급이 있었을 때만)
-  if (ie.leadGrade) {
-    // 행위자는 실제 로그인 사용자 — 규칙이 actorId == 본인만 허용(다른 사람 id 를 넣으면 기록이 거부된다)
-    const actorId = auth.currentUser?.uid ?? ie.leadSubmittedBy ?? 'unknown';
-    createAuditLog({
-      action: 'EVAL_GRADE_CHANGE',
-      actorId,
-      actorName: actorId,
-      targetId: ie.userId,
-      targetName: '',
-      details: `${ie.cycleYear}년 평가 / 팀장 의견 회수 (leadGrade: ${ie.leadGrade} → ∅)`,
-    }).catch(err => console.warn('[D-3 audit] withdrawLeadOpinion 실패:', err));
-  }
-}
-
-/**
- * 본부장 2차 의견 회수: hqGrade/hqComment/hqReviewedBy/hqReviewedAt 제거.
- * 임원 확정 후에는 호출자가 차단할 것.
- * status 는 leadSubmittedBy 있으면 LEAD_REVIEWED, 없으면 SELF_SUBMITTED 로 복귀.
- */
-export async function withdrawHqOpinion(ie: IndividualEvaluation) {
-  const { deleteField: del } = await import('firebase/firestore');
-  const revertStatus: IndividualEvalStatus = ie.leadSubmittedBy ? 'LEAD_REVIEWED' : 'SELF_SUBMITTED';
-  await updateDoc(doc(db, COLLECTIONS.INDIVIDUAL_EVALUATIONS, ie.id), {
-    status: revertStatus,
-    hqGrade: del(),
-    hqComment: del(),
-    hqReviewedBy: del(),
-    hqReviewedAt: del(),
-    updatedAt: serverTimestamp(),
-  });
-  if (ie.hqGrade) {
-    const actorId = auth.currentUser?.uid ?? ie.hqReviewedBy ?? 'unknown';
-    createAuditLog({
-      action: 'EVAL_GRADE_CHANGE',
-      actorId,
-      actorName: actorId,
-      targetId: ie.userId,
-      targetName: '',
-      details: `${ie.cycleYear}년 평가 / 본부장 의견 회수 (hqGrade: ${ie.hqGrade} → ∅)`,
-    }).catch(err => console.warn('[D-3 audit] withdrawHqOpinion 실패:', err));
-  }
 }
 
 /**
@@ -2444,42 +2399,42 @@ export async function submitWeightChangeRequest(req: {
   }
 }
 
-/** 가중치 배분안 승인 — after 가중치를 각 목표에 반영 */
-export async function approveWeightChangeRequest(userId: string, year: number, decidedBy: string): Promise<void> {
-  const id = weightReqId(userId, year);
-  const snap = await getDoc(doc(db, 'weightChangeRequests', id));
-  if (!snap.exists()) throw new Error('가중치 변경 요청을 찾을 수 없습니다.');
-  const req = reviveWeightReq(snap.id, snap.data());
-  if (req.status !== 'PENDING') throw new Error('이미 처리된 요청입니다.');
-  // after 가중치를 각 목표의 "사람별 가중치 맵(weights[userId])"에 적용 (공동 목표에서 사람마다 다른 기여도)
-  // ★ 승인 시점 재검증: 제출 후 이관/공동수행자 해제 등으로 본인이 더 이상 소유·참여자가 아닌 목표는 건너뜀
-  //    (스냅샷 after 에 남아있어도 이관된 업무에 가중치를 다시 써넣지 않도록 — 잔존·합계 초과 재발 방지)
-  await Promise.all(Object.entries(req.after).map(async ([goalId, w]) => {
-    try {
-      const gSnap = await getDoc(doc(db, COLLECTIONS.GOALS, goalId));
-      if (!gSnap.exists()) return;
-      const g = gSnap.data() as Goal;
-      const isParticipant = g.userId === req.userId || (g.collaboratorIds ?? []).includes(req.userId);
-      if (!isParticipant) { console.warn('[가중치 적용] 건너뜀 — 비참여 목표', goalId); return; }
-      await updateGoal(goalId, { [`weights.${req.userId}`]: w } as Partial<Goal>);
-    } catch (e) { console.error('[가중치 적용] 실패', goalId, e); }
-  }));
-  await updateDoc(doc(db, 'weightChangeRequests', id), {
-    status: 'APPROVED', decidedBy, decidedAt: serverTimestamp(), updatedAt: serverTimestamp(),
+// ── 가중치 배분안 승인·반려 — 서버 경유(/api/goals/weight-request) ──────────────
+// 승인 기록과 목표별 가중치 반영은 서버만 한다(firestore.rules 가 승인자의 직접 쓰기를 막는다).
+// 서버가 '이 요청의 승인자이고 요청자의 현재 소속 조직 책임자인지', '요청자가 수행자·공동수행자인 목표인지'를
+// 확인한 뒤 한 번에 반영한다. 거절되면 서버가 준 사유가 Error.message 로 전달된다.
+async function callWeightRequest(body: Record<string, unknown>): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) throw new Error('로그인이 필요합니다.');
+  const idToken = await fbUser.getIdToken();
+  const res = await fetch('/api/goals/weight-request', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
+  if (res.ok) return;
+  const data = await res.json().catch(() => ({}));
+  throw new Error(
+    res.status === 401
+      ? '로그인이 만료되었습니다. 다시 로그인해 주세요.'
+      : (typeof data?.error === 'string' && data.error ? data.error : '처리에 실패했습니다.'),
+  );
+}
+
+/** 가중치 배분안 승인 — 서버가 after 가중치를 각 목표의 사람별 가중치(weights[요청자])에 반영하고 승인으로 기록 */
+export async function approveWeightChangeRequest(userId: string, year: number): Promise<void> {
+  await callWeightRequest({ op: 'approve', userId, year });
   await createNotification({
-    userId: req.userId, type: 'GOAL_COMMENT', category: 'GOAL',
+    userId, type: 'GOAL_COMMENT', category: 'GOAL',
     title: '가중치 변경 승인됨',
     message: `${year}년 핵심목표 가중치 배분 변경이 승인되었습니다.`,
     link: '/goals', read: false,
   } as any).catch(() => {});
 }
 
-export async function rejectWeightChangeRequest(userId: string, year: number, decidedBy: string, comment?: string): Promise<void> {
-  const id = weightReqId(userId, year);
-  await updateDoc(doc(db, 'weightChangeRequests', id), {
-    status: 'REJECTED', decidedBy, decidedAt: serverTimestamp(), comment: comment ?? null, updatedAt: serverTimestamp(),
-  });
+/** 가중치 배분안 반려 — 서버가 반려로 기록(목표는 건드리지 않음) */
+export async function rejectWeightChangeRequest(userId: string, year: number, comment?: string): Promise<void> {
+  await callWeightRequest({ op: 'reject', userId, year, comment: comment ?? null });
   await createNotification({
     userId, type: 'GOAL_COMMENT', category: 'GOAL',
     title: '가중치 변경 반려됨',

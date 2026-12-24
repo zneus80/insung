@@ -10,9 +10,9 @@ import {
   fillSelfEvalGoalsOutsideScope,
   getSelfEvaluationsByUsers,
   getMentoringFormsByUsers,
-  upsertIndividualEvaluation,
-  withdrawLeadOpinion,
-  withdrawHqOpinion,
+  submitEvalOpinion,
+  withdrawEvalOpinion,
+  evalWriteMessage,
   getIndividualEvaluationsByOrg,
   getUsersByOrganization,
   getAllUsers,
@@ -378,6 +378,7 @@ function TeamLeadEvalView() {
       const existing = indivEvals[memberId];
       // 본부장이 평가 대상이 팀장(TEAM_LEAD) 인 경우 → 본부장이 1차 의견자 (leadGrade)
       // 본부장이 평가 대상이 팀원(MEMBER) 인 경우 → 본부장은 2차 (hqGrade), 팀장 의견 선행 필요
+      // 저장은 서버가 수행한다(/api/evaluation/grade) — 권한·단계(상위 검토·확정 여부)를 서버가 다시 확인한다.
       let nextStage: 'HQ' | 'EXEC';
       let notifType: 'EVAL_HQ_REVIEWED' | 'EVAL_LEAD_REVIEWED';
       if (isHQHead && member?.role === 'MEMBER') {
@@ -385,28 +386,14 @@ function TeamLeadEvalView() {
           toast.error('팀장 의견 제출이 먼저 필요합니다.');
           return;
         }
-        await upsertIndividualEvaluation(memberId, year, {
-          organizationId: member?.organizationId ?? userProfile.organizationId,
-          hqGrade: op.grade as EvaluationGrade,
-          hqComment: op.comment,
-          hqReviewedBy: userProfile.id,
-          hqReviewedAt: new Date(),
-          status: 'HQ_REVIEWED',
-        });
+        await submitEvalOpinion(memberId, year, { kind: 'HQ', grade: op.grade as EvaluationGrade, comment: op.comment });
         toast.success(`${member?.name ?? ''} ${userProfile.position || '본부장'} 2차 의견을 제출했습니다.`);
         nextStage = 'EXEC';
         notifType = 'EVAL_HQ_REVIEWED';
       } else {
         // (1) 일반 팀장의 팀원 평가 → 1차 의견(leadGrade)
         // (2) 본부장의 팀장 평가 → 1차 의견(leadGrade)
-        await upsertIndividualEvaluation(memberId, year, {
-          organizationId: member?.organizationId ?? userProfile.organizationId,
-          leadGrade: op.grade as EvaluationGrade,
-          leadComment: op.comment,
-          leadSubmittedBy: userProfile.id,
-          leadSubmittedAt: new Date(),
-          status: 'LEAD_REVIEWED',
-        });
+        await submitEvalOpinion(memberId, year, { kind: 'LEAD', grade: op.grade as EvaluationGrade, comment: op.comment });
         toast.success(`${member?.name ?? ''} 평가 의견을 제출했습니다.`);
         // 본부장이 팀장을 1차 평가 — 다음은 임원
         nextStage = isHQHead && member?.role === 'TEAM_LEAD' ? 'EXEC' : 'HQ';
@@ -449,6 +436,11 @@ function TeamLeadEvalView() {
       }
 
       await load();
+    } catch (err) {
+      console.error('[의견 제출] 실패:', err);
+      toast.error(evalWriteMessage(err, '의견 제출에 실패했습니다.'));
+      // 다른 사람이 먼저 단계를 진행해 거절된 경우 화면을 최신 상태로 맞춘다
+      load().catch(() => {});
     } finally { setSaving(null); }
   }
 
@@ -470,16 +462,17 @@ function TeamLeadEvalView() {
     setSaving(memberId);
     try {
       if (isHQ2nd) {
-        await withdrawHqOpinion(ie);
+        await withdrawEvalOpinion(memberId, year, 'HQ');
         toast.success(`${myTitle} 2차 의견을 회수했습니다.`);
       } else {
-        await withdrawLeadOpinion(ie);
+        await withdrawEvalOpinion(memberId, year, 'LEAD');
         toast.success('평가 의견을 회수했습니다.');
       }
       await load();
     } catch (err) {
       console.error('[의견 회수] 실패:', err);
-      toast.error('회수에 실패했습니다.');
+      toast.error(evalWriteMessage(err, '회수에 실패했습니다.'));
+      load().catch(() => {});
     } finally { setSaving(null); }
   }
 

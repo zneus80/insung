@@ -555,7 +555,8 @@ function MyGoalsView() {
                         participantNames={names.length > 1 ? names : undefined}
                         onEdit={isMine && ['DRAFT', 'REJECTED', 'APPROVED', 'IN_PROGRESS'].includes(g.status) ? handleEdit : undefined}
                         onTrash={canTrash ? handleTrash : undefined}
-                        onWithdraw={isMine && g.status === 'PENDING_APPROVAL' ? handleWithdraw : undefined}
+                        // 승인 요청 회수(임시저장 복귀)는 신규 상신 건만 — 승인됐던 목표의 수정 요청은 상세 화면의 '수정 요청 회수'(원복)로 처리
+                        onWithdraw={isMine && g.status === 'PENDING_APPROVAL' && !g.modifyRequestedBy ? handleWithdraw : undefined}
                         onResubmit={isMine && g.status === 'REJECTED' ? handleResubmit : undefined}
                       />
                     );

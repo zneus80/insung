@@ -109,7 +109,7 @@ function ApprovalsContent() {
     if (!userProfile) return;
     setActionLoading(`w_${req.id}`);
     try {
-      await approveWeightChangeRequest(req.userId, req.cycleYear, userProfile.id);
+      await approveWeightChangeRequest(req.userId, req.cycleYear);
       toast.success(`${req.userName ?? ''}님 가중치 배분을 승인했습니다.`);
       setWeightReqs(prev => prev.filter(r => r.id !== req.id));
     } catch (e: any) { toast.error(e?.message ?? '승인 실패'); }
@@ -123,7 +123,7 @@ function ApprovalsContent() {
     if (!userProfile || !req) return;
     setActionLoading(`w_${req.id}`);
     try {
-      await rejectWeightChangeRequest(req.userId, req.cycleYear, userProfile.id, weightRejectComment.trim() || undefined);
+      await rejectWeightChangeRequest(req.userId, req.cycleYear, weightRejectComment.trim() || undefined);
       toast.success(`${req.userName ?? ''}님 가중치 배분을 반려했습니다.`);
       setWeightReqs(prev => prev.filter(r => r.id !== req.id));
       setWeightRejectTarget(null);

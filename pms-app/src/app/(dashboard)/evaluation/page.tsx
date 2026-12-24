@@ -14,7 +14,10 @@ import {
   getMentoringFormsByUsers,
   upsertSelfEvaluation,
   getIndividualEvaluation,
-  upsertIndividualEvaluation,
+  assignEvalGrade,
+  confirmEvalUnit,
+  requestEvalRevise,
+  evalWriteMessage,
   getIndividualEvaluationsByOrg,
   getAllUsers,
   getOrganizations,
@@ -227,12 +230,8 @@ function ExecutiveEvalView() {
         orphans.forEach((ie, i) => {
           if (!ie) return;
           const m = missingMembers[i];
+          // 화면 표시만 보정한다. 문서의 조직 보강은 다음 저장 때 서버(/api/evaluation/grade)가 수행.
           ieMap[ie.userId] = { ...ie, organizationId: ie.organizationId ?? m.organizationId };
-          // 백그라운드 보강 (UI 차단 안 함)
-          if (!ie.organizationId) {
-            upsertIndividualEvaluation(ie.userId, year, { organizationId: m.organizationId })
-              .catch(err => console.error('[데이터 힐링] IE organizationId 보강 실패:', err));
-          }
         });
       }
       setIndivEvals(ieMap);
@@ -409,17 +408,14 @@ function ExecutiveEvalView() {
 
     setSaving(memberId);
     try {
-      const orgId = member0.organizationId ?? userProfile.organizationId;
-      await upsertIndividualEvaluation(memberId, year, {
-        organizationId: orgId,
-        execGrade: input.grade as EvaluationGrade,
-        execComment: input.comment,
-      });
+      // 저장은 서버가 수행한다(/api/evaluation/grade) — 배정 권한·확정 여부·배분표 잔여를 서버가 다시 확인한다.
+      await assignEvalGrade(memberId, year, { grade: input.grade as EvaluationGrade, comment: input.comment });
       toast.success(`${member0.name ?? ''} 등급을 배정했습니다. (확정 전까지 수정 가능)`);
       await load();
     } catch (err) {
       console.error('[등급배정] 실패:', err);
-      toast.error('등급 배정에 실패했습니다.');
+      toast.error(evalWriteMessage(err, '등급 배정에 실패했습니다.'));
+      load().catch(() => {});
     } finally { setSaving(null); }
   }
 
@@ -432,6 +428,7 @@ function ExecutiveEvalView() {
     if (locked) { toast.error(`${year}년은 확정된 연도입니다.`); return; }
     if (!quotaByUnit[rootId]) { toast.error('조직 평가 등급(쿼터)이 확정되지 않았습니다.'); return; }
     const role = roleByUnit[rootId];
+    if (!role) { toast.error('이 평가 단위를 확정할 권한이 없습니다.'); return; }
     const orgName = allOrgs.find(o => o.id === rootId)?.name ?? '';
     const list = evalTargetsOf(rootId);
 
@@ -441,21 +438,15 @@ function ExecutiveEvalView() {
       if (!confirm(`${orgName} ${list.length}명의 평가를 최종 확정합니다.\n최종 확정 후에는 수정하려면 HR 관리자가 쿼터를 재조정해야 합니다.\n진행하시겠습니까?`)) return;
       setFinalizing(rootId);
       try {
-        const targets = list.filter(m => isUnitConfirmedEval(indivEvals[m.id]));
-        await Promise.all(targets.map(m => {
-          const ie = indivEvals[m.id]!;
-          return upsertIndividualEvaluation(m.id, year, {
-            organizationId: m.organizationId,
-            execGrade: ie.execGrade as EvaluationGrade,
-            execComment: ie.execComment ?? '',
-            execConfirmedBy: userProfile.id,
-            execConfirmedAt: new Date(),
-            status: 'EXEC_CONFIRMED',
-          });
-        }));
+        // 서버가 대상자 전원을 한 번에 확정한다(일부만 확정되는 일이 없다).
+        await confirmEvalUnit(rootId, year, 'FINAL');
         toast.success(`${orgName} 평가가 최종 확정되었습니다. (${list.length}명)`);
         await load();
-      } catch (err) { console.error('[최종확정] 실패:', err); toast.error('최종 확정에 실패했습니다.'); }
+      } catch (err) {
+        console.error('[최종확정] 실패:', err);
+        toast.error(evalWriteMessage(err, '최종 확정에 실패했습니다.'));
+        load().catch(() => {});
+      }
       finally { setFinalizing(null); }
       return;
     }
@@ -463,7 +454,6 @@ function ExecutiveEvalView() {
     // SOLE / UNIT — 전원 배정 필요
     const unassigned = list.filter(m => !indivEvals[m.id]?.execGrade);
     if (unassigned.length > 0) { toast.error(`미배정 ${unassigned.length}명 — 전원에게 등급을 배정해야 확정할 수 있습니다.`); return; }
-    const targetStatus: IndividualEvaluation['status'] = role === 'SOLE' ? 'EXEC_CONFIRMED' : 'HQ_REVIEWED';
     const actionLabel = role === 'SOLE' ? '평가완료(최종 확정)' : '본부 확정';
     const note = role === 'SOLE'
       ? '확정 후에는 수정하려면 HR 관리자가 쿼터를 재조정해야 합니다.'
@@ -472,25 +462,15 @@ function ExecutiveEvalView() {
 
     setFinalizing(rootId);
     try {
-      const targets = list.filter(m => {
-        const s = indivEvals[m.id]?.status;
-        return s !== 'EXEC_CONFIRMED' && s !== 'PUBLISHED' && !isUnitConfirmedEval(indivEvals[m.id]);
-      });
-      await Promise.all(targets.map(m => {
-        const ie = indivEvals[m.id]!;
-        const patch: Partial<IndividualEvaluation> = {
-          organizationId: m.organizationId,
-          execGrade: ie.execGrade as EvaluationGrade,
-          execComment: ie.execComment ?? '',
-          status: targetStatus,
-        };
-        if (role === 'SOLE') { patch.execConfirmedBy = userProfile.id; patch.execConfirmedAt = new Date(); }
-        else { patch.unitConfirmedBy = userProfile.id; patch.unitConfirmedAt = new Date(); }
-        return upsertIndividualEvaluation(m.id, year, patch);
-      }));
+      // 서버가 대상자 전원을 한 번에 확정한다 — 전원 배정 여부와 배분표 초과 여부도 서버가 다시 확인한다.
+      await confirmEvalUnit(rootId, year, role);
       toast.success(`${orgName} ${actionLabel} 완료 (${list.length}명)`);
       await load();
-    } catch (err) { console.error('[단위확정] 실패:', err); toast.error('확정 처리에 실패했습니다.'); }
+    } catch (err) {
+      console.error('[단위확정] 실패:', err);
+      toast.error(evalWriteMessage(err, '확정 처리에 실패했습니다.'));
+      load().catch(() => {});
+    }
     finally { setFinalizing(null); }
   }
 
@@ -505,14 +485,8 @@ function ExecutiveEvalView() {
     if (comment === null) return;
     setFinalizing(rootId);
     try {
-      await Promise.all(list.map(m => upsertIndividualEvaluation(m.id, year, {
-        organizationId: m.organizationId,
-        status: 'LEAD_REVIEWED',
-        unitConfirmedBy: '', // 본부 확정 표식 해제 — 이후 본부장 의견(HQ_REVIEWED)이 다시 들어와도 '확정'으로 오인되지 않게
-        reviseComment: comment.trim(),
-        reviseBy: userProfile.id,
-        reviseAt: new Date(),
-      })));
+      // 서버가 본부 확정 표식을 풀고(LEAD_REVIEWED 로 복귀) 수정 의견을 기록한다.
+      await requestEvalRevise(rootId, year, comment.trim());
       // 본부 임원에게 알림
       const unitLeaderId = allOrgs.find(o => o.id === rootId)?.leaderId;
       if (unitLeaderId && unitLeaderId !== userProfile.id) {
@@ -528,7 +502,11 @@ function ExecutiveEvalView() {
       }
       toast.success(`${orgName} 수정요청을 보냈습니다. (${list.length}명, 본부 임원 재배정 대기)`);
       await load();
-    } catch (err) { console.error('[수정요청] 실패:', err); toast.error('수정요청에 실패했습니다.'); }
+    } catch (err) {
+      console.error('[수정요청] 실패:', err);
+      toast.error(evalWriteMessage(err, '수정요청에 실패했습니다.'));
+      load().catch(() => {});
+    }
     finally { setFinalizing(null); }
   }
 

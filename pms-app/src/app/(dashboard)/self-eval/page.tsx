@@ -6,7 +6,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import {
   getGoalsByUser, getWeeklyTasksByMembersAndYear, listInnovationActivitiesByUser,
-  getSelfEvaluation, upsertSelfEvaluation, upsertIndividualEvaluation,
+  getSelfEvaluation, upsertSelfEvaluation, markSelfEvalSubmitted,
   getOrganizations, getAllUsers, setWeeklyItemImportant, setWeeklyItemLeadStar, getScopeTeamWeeklyTasksByYear,
   requestSelfEvalEdit, withdrawSelfEvalEditRequest, getHrAdmins, createNotification,
 } from '@/lib/firestore';
@@ -243,10 +243,8 @@ export default function SelfEvalPage() {
       if (submit) {
         setStatus('SUBMITTED');
         try {
-          await upsertIndividualEvaluation(userProfile.id, year, {
-            organizationId: userProfile.organizationId,
-            status: 'SELF_SUBMITTED',
-          });
+          // 개인평가 상태를 '자기평가 제출'로 — 평가 문서는 서버만 쓴다(/api/evaluation/grade)
+          await markSelfEvalSubmitted(year);
         } catch (err) { console.error('[평가 체인 시작] 실패:', err); }
         try {
           const [allOrgs, allUsers] = await Promise.all([getOrganizations(), getAllUsers()]);
