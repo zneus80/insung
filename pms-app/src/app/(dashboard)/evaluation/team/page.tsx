@@ -745,7 +745,7 @@ function TeamLeadEvalView() {
                     <p className={`text-sm font-bold ${isHQHead ? 'text-indigo-700' : 'text-blue-700'}`}>
                       {(() => {
                         const myTitle = userProfile?.position || (isHQHead ? '본부장' : '팀장');
-                        // 표기 변경(2026-12-24 요청): '등급 의견' → '등급 추천', 제출 버튼은 '제출'
+                        // 표기 변경(2026-12-24 요청): '등급 의견' → '등급 추천', 버튼은 '제출'·'추천 수정'·'추천 회수'
                         if (isHQ2ndOpinion) return `${myTitle} 2차 등급 추천`;
                         if (isHQ1stOpinion) return `${myTitle} 1차 등급 추천 (팀장 평가)`;
                         return `${myTitle} 등급 추천`;
@@ -783,8 +783,8 @@ function TeamLeadEvalView() {
                       ) : alreadySubmittedByMe ? (
                         <>
                           <span className="text-xs text-blue-600 mr-auto">제출됨 · 상위 확정 전</span>
-                          <Button variant="outline" size="sm" disabled={saving === member.id} onClick={() => handleWithdrawOpinion(member.id)}>의견 회수</Button>
-                          <Button size="sm" disabled={saving === member.id || !op.grade || locked || beforePeriod || !ready} title={notReadyTitle ?? (beforePeriod ? '평가기간에만 제출할 수 있습니다.' : undefined)} onClick={() => handleSubmitOpinion(member.id)}>{saving === member.id ? '저장 중...' : '의견 수정'}</Button>
+                          <Button variant="outline" size="sm" disabled={saving === member.id} onClick={() => handleWithdrawOpinion(member.id)}>추천 회수</Button>
+                          <Button size="sm" disabled={saving === member.id || !op.grade || locked || beforePeriod || !ready} title={notReadyTitle ?? (beforePeriod ? '평가기간에만 제출할 수 있습니다.' : undefined)} onClick={() => handleSubmitOpinion(member.id)}>{saving === member.id ? '저장 중...' : '추천 수정'}</Button>
                         </>
                       ) : (
                         <Button size="sm" disabled={saving === member.id || !op.grade || locked || beforePeriod || !ready} title={notReadyTitle ?? (beforePeriod ? '평가기간에만 제출할 수 있습니다.' : undefined)} onClick={() => handleSubmitOpinion(member.id)}>{saving === member.id ? '제출 중...' : '제출'}</Button>

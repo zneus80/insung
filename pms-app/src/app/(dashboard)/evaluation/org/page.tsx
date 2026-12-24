@@ -156,9 +156,10 @@ function OrgEvaluationContent() {
   const isCeoViewer = !!userProfile?.isCeoViewer;
   // 조직평가관리(등급 지정) — CEO / HR 마스터 / CEO Viewer (모두 조회 가능)
   const canSeeGradeSection = isCeo || isHrMaster || isCeoViewer;
-  // 실제 등급 변경 권한 — CEO 본인 (isCeoViewer 가 부여되면 같은 CEO 라도 권한 박탈 = 각자대표 중 viewer 케이스)
-  // 등급 결정: CEO + HR마스터 (CEO Viewer 는 조회 전용)
-  const canModifyGrade = (isCeo || isHrMaster) && !isCeoViewer;
+  // 등급 지정·변경 권한 — HR 마스터만.
+  //  (2026-12-24 결정) 최고관리자(CEO)는 조직평가관리에서 등급을 바꿀 수 없고 조회만 한다. CEO Viewer 도 조회 전용.
+  //  규칙(firestore.rules: orgEvaluations·orgGradeHistories 쓰기)도 HR 마스터만 허용한다.
+  const canModifyGrade = isHrMaster && !isCeoViewer;
   // mode 쿼리에 따라 표시할 섹션 결정. mode 없으면 권한대로 모두 표시
   const showGradeSection = canSeeGradeSection && mode !== 'quota';
   const showQuotaSection = isHrAdmin && mode !== 'grade';
@@ -329,11 +330,11 @@ function OrgEvaluationContent() {
     }
   }, [loading]);
 
-  // ── CEO: 등급 지정 ──────────────────────────
+  // ── HR 마스터: 등급 지정 ──────────────────────────
   async function handleGradeAssign(org: Organization, grade: EvaluationGrade) {
     if (!userProfile) return;
     if (!canModifyGrade) {
-      toast.error('등급 확정 권한이 없습니다 (최고관리자 전용).');
+      toast.error('등급 지정·변경 권한이 없습니다 (HR 마스터 전용).');
       return;
     }
     const current = getEval(org.id);
@@ -404,7 +405,7 @@ function OrgEvaluationContent() {
     } finally { setSavingGrade(null); }
   }
 
-  // ── CEO: 이력 조회 ──────────────────────────
+  // ── 이력 조회 ──────────────────────────
   async function openHistory(org: Organization) {
     setHistoryOrg(org);
     setHistoryLoading(true);
@@ -566,7 +567,7 @@ function OrgEvaluationContent() {
       <Header title={headerTitle} />
       <div className="flex-1 overflow-y-auto p-6 space-y-6">
 
-        {/* ── 등급 지정 (CEO·HR 마스터) ── */}
+        {/* ── 등급 지정 (HR 마스터. 최고관리자·CEO Viewer 는 조회 전용) ── */}
         {showGradeSection && (
           <section className="space-y-3">
             <div>
@@ -575,7 +576,7 @@ function OrgEvaluationContent() {
                 부문/공장 단위 조직의 등급을 지정합니다. 상위 부문 없이 단독으로 운영되는 팀도 여기서 등급을 지정합니다.
                 등급 변경 시 이력이 자동으로 기록되며, 쿼터 확정 후 등급 변경 시 재확정이 필요합니다.
                 {!canModifyGrade && (
-                  <span className="ml-1 text-blue-600">· 조회 전용입니다 (등급 확정은 최고관리자 권한).</span>
+                  <span className="ml-1 text-blue-600">· 조회 전용입니다 (등급 지정·변경은 HR 마스터 권한).</span>
                 )}
                 {canModifyGrade && !isActiveGradeYear && (
                   <span className="ml-1 text-orange-600">· 활성 연도가 아니므로 등급 변경이 불가합니다 (조회 전용).</span>
@@ -707,7 +708,7 @@ function OrgEvaluationContent() {
                       <th className="px-4 py-3 text-left">유형</th>
                       <th className="px-4 py-3 text-right">산하 인원</th>
                       <th className="px-4 py-3 text-center">현재 등급</th>
-                      <th className="px-4 py-3 text-center">권고 인원 (A/B/C/D/E)</th>
+                      <th className="px-4 py-3 text-center">개인성과배분 (A/B/C/D/E)</th>
                       <th className="px-4 py-3 text-center">등급 변경</th>
                       <th className="px-4 py-3 text-center">쿼터 상태</th>
                       <th className="px-4 py-3 text-center">이력</th>
@@ -718,7 +719,7 @@ function OrgEvaluationContent() {
                       const ev = getGradeYearEval(org.id);
                       const quota = divQuotas.find(q => q.organizationId === org.id);
                       const memberCount = getMemberCount(org.id);
-                      // 등급 확정 후 권고 인원 자동 계산 (조직평가인원관리의 권고 인원과 동일)
+                      // 등급 확정 후 개인성과배분(구 '권고 인원') 자동 계산 (조직평가인원관리의 개인성과배분과 동일)
                       const autoQuota = ev?.grade && ev.status === 'APPROVED' && memberCount > 0
                         ? calcAutoQuotas(ev.grade, memberCount, globalQuotas)
                         : null;
@@ -742,7 +743,7 @@ function OrgEvaluationContent() {
                           </td>
                           <td className="px-4 py-3 text-center">
                             {(() => {
-                              // HR마스터가 조직평가인원관리에서 확정한 쿼터 — 확정 시 권고 아래 행으로 표시
+                              // HR마스터가 조직평가인원관리에서 확정한 쿼터 — 확정 시 개인성과배분 아래 행으로 표시
                               const confirmedQuota = quota?.status === 'CONFIRMED' ? quota : null;
                               if (!autoQuota && !confirmedQuota) {
                                 return <span className="text-xs text-gray-300">등급 확정 후 자동 계산</span>;
@@ -770,7 +771,7 @@ function OrgEvaluationContent() {
                                     })}
                                   </div>
                                   <p className="text-[10px] text-gray-400">
-                                    상단 권고 · 하단 확정{confirmedQuota ? ' (HR 쿼터 확정)' : ' (쿼터 미확정)'}
+                                    상단 개인성과배분 · 하단 확정{confirmedQuota ? ' (HR 쿼터 확정)' : ' (쿼터 미확정)'}
                                   </p>
                                 </div>
                               );
@@ -839,7 +840,7 @@ function OrgEvaluationContent() {
               <div>
                 <h3 className="font-semibold text-gray-900">{year}년 개인 등급 쿼터 확정</h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  최고관리자가 지정한 조직 등급 기반으로 개인 등급 쿼터를 확정합니다.
+                  조직평가관리에서 지정된 조직 등급을 기반으로 개인 등급 쿼터를 확정합니다.
                   자동 계산 인원을 조정 후 <strong>확정 인원 합계 = 총 인원</strong>이 되면 확정할 수 있습니다.
                 </p>
               </div>
@@ -915,7 +916,7 @@ function OrgEvaluationContent() {
                       {/* 쿼터 입력 */}
                       {!ev?.grade ? (
                         <div className="px-5 py-4 text-sm text-gray-400 text-center">
-                          최고관리자가 조직 등급을 지정한 후 쿼터를 설정할 수 있습니다.
+                          조직평가관리에서 조직 등급이 지정된 후 쿼터를 설정할 수 있습니다.
                         </div>
                       ) : totalMembers === 0 ? (
                         <div className="px-5 py-4 text-sm text-gray-400 text-center">
@@ -939,9 +940,9 @@ function OrgEvaluationContent() {
                                 </tr>
                               </thead>
                               <tbody>
-                                {/* 권고 인원 (자동 계산) */}
+                                {/* 개인성과배분(구 '권고 인원', 자동 계산) */}
                                 <tr className="text-gray-400 text-xs border-b border-dashed">
-                                  <td className="py-2 px-2 text-left">권고 인원</td>
+                                  <td className="py-2 px-2 text-left">개인성과배분</td>
                                   {GRADES.map(g => (
                                     <td key={g} className="py-2 px-2">
                                       {autoQuota?.[g] ?? '-'}

@@ -644,9 +644,10 @@ service cloud.firestore {
 
     // 조직 평가
     match /orgEvaluations/{id} {
-      // §6-1: 직접 읽기·쓰기는 HR마스터·CEO 만(HR관리자 제외). 그 외는 /api/evaluation/org-grade(공개 후·본인 소속 조직만) 경유.
+      // §6-1: 직접 읽기는 HR마스터·CEO 만(HR관리자 제외). 그 외는 /api/evaluation/org-grade(공개 후·본인 소속 조직만) 경유.
       allow read: if isHrMaster() || isCeo();
-      allow write: if isHrMaster() || isCeo();
+      // 조직 등급 지정·변경은 HR마스터만(2026-12-24 결정 — 최고관리자는 조직평가관리에서 조회만 한다).
+      allow write: if isHrMaster();
     }
 
     // 개인 평가 — 읽기 권한 잠금 (v0.10, 옵션 E API 프록시):
@@ -726,8 +727,8 @@ service cloud.firestore {
     match /orgGradeHistories/{id} {
       // 조직등급 변경 이력(등급 값 포함) — 조직평가 관리 화면(HR마스터·CEO) 전용
       allow read: if isHrMaster() || isCeo();
-      // 등급 결정 권한과 동일 — CEO + HR마스터
-      allow create: if isCeo() || isHrMaster();
+      // 등급 지정·변경 권한과 동일 — HR마스터만(2026-12-24: 최고관리자 제외)
+      allow create: if isHrMaster();
     }
 
     // 부문/공장별 개인 등급 쿼터
