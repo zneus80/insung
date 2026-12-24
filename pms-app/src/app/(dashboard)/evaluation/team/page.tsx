@@ -745,9 +745,10 @@ function TeamLeadEvalView() {
                     <p className={`text-sm font-bold ${isHQHead ? 'text-indigo-700' : 'text-blue-700'}`}>
                       {(() => {
                         const myTitle = userProfile?.position || (isHQHead ? '본부장' : '팀장');
-                        if (isHQ2ndOpinion) return `${myTitle} 2차 의견`;
-                        if (isHQ1stOpinion) return `${myTitle} 1차 의견 (팀장 평가)`;
-                        return `${myTitle} 등급 의견`;
+                        // 표기 변경(2026-12-24 요청): '등급 의견' → '등급 추천', 제출 버튼은 '제출'
+                        if (isHQ2ndOpinion) return `${myTitle} 2차 등급 추천`;
+                        if (isHQ1stOpinion) return `${myTitle} 1차 등급 추천 (팀장 평가)`;
+                        return `${myTitle} 등급 추천`;
                       })()}
                     </p>
                     {!ready && (
@@ -786,7 +787,7 @@ function TeamLeadEvalView() {
                           <Button size="sm" disabled={saving === member.id || !op.grade || locked || beforePeriod || !ready} title={notReadyTitle ?? (beforePeriod ? '평가기간에만 제출할 수 있습니다.' : undefined)} onClick={() => handleSubmitOpinion(member.id)}>{saving === member.id ? '저장 중...' : '의견 수정'}</Button>
                         </>
                       ) : (
-                        <Button size="sm" disabled={saving === member.id || !op.grade || locked || beforePeriod || !ready} title={notReadyTitle ?? (beforePeriod ? '평가기간에만 제출할 수 있습니다.' : undefined)} onClick={() => handleSubmitOpinion(member.id)}>{saving === member.id ? '제출 중...' : '의견 제출'}</Button>
+                        <Button size="sm" disabled={saving === member.id || !op.grade || locked || beforePeriod || !ready} title={notReadyTitle ?? (beforePeriod ? '평가기간에만 제출할 수 있습니다.' : undefined)} onClick={() => handleSubmitOpinion(member.id)}>{saving === member.id ? '제출 중...' : '제출'}</Button>
                       )}
                     </div>
                   </div>
