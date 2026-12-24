@@ -22,7 +22,7 @@ import {
   COLLECTIONS,
 } from '@/lib/firestore';
 import { notifyNextApprover, notifyAllChainParties, type GoalBroadcastEvent } from '@/lib/goal-notifications';
-import { approverTitle, topExecOrgOf } from '@/lib/approval-filters';
+import { approverTitle, topExecOrgOf, computeDirectSubmitApproval, stageLabel } from '@/lib/approval-filters';
 import TaskGoalForm from '@/components/goals/TaskGoalForm';
 import MemberInfoModal from '@/components/members/MemberInfoModal';
 import GeneralGoalForm from '@/components/goals/GeneralGoalForm';
@@ -207,25 +207,43 @@ export default function GoalDetailPage() {
     if (blockIfLocked()) return;
     setActionLoading(true);
     try {
+      // 상신자가 이 목표의 결재자인 단계는 자동 승인 — 폼 상신과 같은 계산(computeDirectSubmitApproval).
+      //  팀장 역할 본부장이 산하 팀에 등록한 본인 목표는 결재선 첫 단계가 본인이라,
+      //  '승인요청'으로만 올리면 본인도 임원도 승인할 수 없어 결재가 멈춘다. 그 외에는 종전대로 '승인요청'.
+      const auto = computeDirectSubmitApproval({
+        goal,
+        ownerRole: goalOwner?.role ?? usersMap[goal.userId]?.role,
+        allOrgs,
+        submitterId: userProfile.id,
+        submitterRole: userProfile.role,
+        submitterOrgId: userProfile.organizationId,
+      });
       // 재상신은 결재를 처음부터 다시 — 이전 사이클(반려 전)의 승인 기록이 남으면 단계를 건너뛴다.
-      await updateGoal(id, { status: 'PENDING_APPROVAL', ...clearedApprovalFields() } as unknown as Partial<Goal>);
+      //  (자동 승인 기록은 비운 뒤에 덮어쓴다)
+      await updateGoal(id, { status: auto.status, ...clearedApprovalFields(), ...auto.fields } as unknown as Partial<Goal>);
       await addGoalHistory({
         goalId: id, changedBy: userProfile.id,
         changeType: 'STATUS_CHANGED',
-        previousStatus: goal.status, newStatus: 'PENDING_APPROVAL',
-        comment: '승인 요청',
+        previousStatus: goal.status, newStatus: auto.status,
+        comment: '승인 요청' + (auto.stageRole ? ` (${stageLabel(auto.stageRole)} 단계 자동 승인)` : ''),
         ...(approvalRequestComment.trim() ? { submitComment: approvalRequestComment.trim() } : {}),
       });
+      // 알림 기준 목표 = 저장 직후 상태(지난 승인 기록은 비우고 자동 승인 기록만 반영)
+      const submittedGoal = {
+        ...goal, status: auto.status,
+        leadApprovedBy: undefined, hqApprovedBy: undefined, approvedBy: undefined, topApprovedBy: undefined,
+        ...auto.fields,
+      } as Goal;
       // ── 결재자 알림 (다음 단계) ──
       await notifyNextApprover({
-        goal: { ...goal, status: 'PENDING_APPROVAL' },
+        goal: submittedGoal,
         allOrgs, allUsers: Object.values(usersMap),
         fromUserId: userProfile.id, fromUserName: userProfile.name,
         action: 'SUBMIT',
       });
       // ── F7: 체인 전원 broadcast (수행자·공동수행자·체인 담당자) ──
       await notifyAllChainParties({
-        goal: { ...goal, status: 'PENDING_APPROVAL' },
+        goal: submittedGoal,
         allOrgs, allUsers: Object.values(usersMap),
         fromUserId: userProfile.id, fromUserName: userProfile.name,
         event: 'SUBMITTED',
@@ -1076,6 +1094,10 @@ export default function GoalDetailPage() {
   // 실질적 HQ 중간 승인 단계: HQ와 DIVISION 모두 존재할 때만
   // 본부장 미지정(leaderId 없음) 본부는 결재 단계로 보지 않는다 — 팀장 다음 바로 부문 임원.
   const hasHQInChain = !!hqOrg && !!divOrg && !!hqOrg.leaderId;
+  // 본부장 단계의 책임자가 수행자 본인(팀장 역할 본부장이 산하 팀에 둔 본인 목표 등).
+  // 본인은 자기 목표를 확인할 수 없으므로, 완료 확인은 본부장 단계를 건너뛰고 임원이 바로 확인한다
+  // — 대기 단계 계산(approval-filters currentPendingStageIdx)과 같은 기준.
+  const hqHeadIsOwner = hasHQInChain && hqOrg?.leaderId === goal.userId;
   // 상위임원 단계 존재 — 임원 승인이 최종이 아니라 중간이 됨
   const hasTopExec = !!topOrg;
 
@@ -1144,9 +1166,10 @@ export default function GoalDetailPage() {
     (goal.status === 'PENDING_APPROVAL' && ownerRole === 'EXECUTIVE') ||
     // 임원(부문) 단계 — 아직 부문 승인 전(approvedBy 없음)일 때만. 상위조직 있으면 이후 상위임원이 최종.
     (goal.status === 'LEAD_APPROVED' && !goal.approvedBy && (!hasHQInChain || !!goal.hqApprovedBy)) ||
-    (goal.status === 'COMPLETED' && ownerRole === 'TEAM_LEAD' && !goal.completionExecApprovedBy && (!hasHQInChain || !!goal.completionHqApprovedBy || ownerOrgIsHQ)) ||
+    // 완료 확인: 본부장 단계가 있으면 본부장 확인 후. 단 그 본부장이 수행자 본인이면(hqHeadIsOwner) 임원이 바로 확인.
+    (goal.status === 'COMPLETED' && ownerRole === 'TEAM_LEAD' && !goal.completionExecApprovedBy && (!hasHQInChain || !!goal.completionHqApprovedBy || ownerOrgIsHQ || hqHeadIsOwner)) ||
     (goal.status === 'COMPLETED' && ownerRole === 'EXECUTIVE' && !goal.completionExecApprovedBy) ||
-    (goal.status === 'COMPLETED' && ownerIsMemberLike && !!goal.completionLeadApprovedBy && !goal.completionExecApprovedBy && (!hasHQInChain || !!goal.completionHqApprovedBy)) ||
+    (goal.status === 'COMPLETED' && ownerIsMemberLike && !!goal.completionLeadApprovedBy && !goal.completionExecApprovedBy && (!hasHQInChain || !!goal.completionHqApprovedBy || hqHeadIsOwner)) ||
     (goal.status === 'PENDING_ABANDON' && ownerRole === 'TEAM_LEAD' && !goal.abandonExecApprovedBy) ||
     (goal.status === 'PENDING_ABANDON' && ownerRole === 'EXECUTIVE' && !goal.abandonExecApprovedBy) ||
     (goal.status === 'PENDING_ABANDON' && ownerIsMemberLike && !!goal.abandonLeadApprovedBy && !goal.abandonExecApprovedBy)
@@ -1212,14 +1235,14 @@ export default function GoalDetailPage() {
         ownerIsMemberLike
           ? (!goal.completionLeadApprovedBy
               ? '팀장 1차 확인 대기'
-              : hasHQInChain && !goal.completionHqApprovedBy
+              : hasHQInChain && !hqHeadIsOwner && !goal.completionHqApprovedBy
                 ? '본부장 2차 확인 대기'
                 : !goal.completionExecApprovedBy
                   ? '임원 최종 확인 대기'
                   : null)
-          // 팀장 목표: (본부장 1차) → 임원 최종
+          // 팀장 목표: (본부장 1차) → 임원 최종. 본부장 본인 목표(hqHeadIsOwner)는 본부장 단계 없이 임원 최종.
           : ownerRole === 'TEAM_LEAD'
-            ? (hasHQInChain && !goal.completionHqApprovedBy
+            ? (hasHQInChain && !hqHeadIsOwner && !goal.completionHqApprovedBy
                 ? '본부장 1차 확인 대기'
                 : !goal.completionExecApprovedBy
                   ? '임원 최종 확인 대기'

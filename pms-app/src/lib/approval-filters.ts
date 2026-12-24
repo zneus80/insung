@@ -58,6 +58,50 @@ export function getMyScopeOrgIds(
   return Array.from(new Set([...own, ...led]));
 }
 
+/**
+ * 그 사람이 목표를 둘 수 있는 조직인지 — 주 소속 조직·책임 조직과 그 산하(보관 조직 제외).
+ * 목표 등록 화면의 팀 탭 범위, 보안 규칙(firestore.rules gOrgOk)의 '내 범위'와 같은 기준이다(역할과 무관).
+ */
+export function isOrgInGoalScope(
+  orgId: string,
+  userId: string,
+  userOrgId: string | undefined,
+  allOrgsRaw: Organization[],
+): boolean {
+  const allOrgs = allOrgsRaw.filter(o => !o.archivedAt);
+  if (userOrgId && getDescendantOrgIds(userOrgId, allOrgs).includes(orgId)) return true;
+  return allOrgs.some(o => o.leaderId === userId && getDescendantOrgIds(o.id, allOrgs).includes(orgId));
+}
+
+/**
+ * 목표를 저장할 때의 소속 조직(organizationId).
+ *  - 신규: 산하 팀 탭에서 추가하면 그 팀(targetOrgId), 아니면 수행자의 주 소속.
+ *  - 수정: 수행자를 바꾸지 않았으면 기존 소속을 그대로 둔다.
+ *      겸직 팀장·본부장이 산하 팀에 등록한 목표가 수정·재상신만으로 주 소속으로 옮겨져
+ *      결재선·팀 탭·주간보고 연동이 바뀌던 문제를 막는다.
+ *      다만 기존 소속이 더는 수행자의 범위(isOrgInGoalScope)가 아니면 종전처럼 주 소속으로 되돌린다
+ *      (예: 휴지통에 있던 목표는 조직 이동 때 소속이 갱신되지 않는다 → 복구 후 옛 팀 결재선을 타는 것 방지).
+ *      조직 목록을 못 불러와 범위를 판단할 수 없으면 옮기지 않는다.
+ *  - 수정 + 수행자 변경: 새 수행자의 주 소속(이관).
+ */
+export function resolveGoalOrgId(params: {
+  /** 수정 대상 목표 — 신규면 생략 */
+  editGoal?: Pick<Goal, 'userId' | 'organizationId'>;
+  /** 신규 작성 시 선택된 산하 팀 탭 */
+  targetOrgId?: string;
+  ownerId: string;
+  ownerHomeOrgId: string;
+  allOrgs: Organization[];
+}): string {
+  const { editGoal, targetOrgId, ownerId, ownerHomeOrgId, allOrgs } = params;
+  if (!editGoal) return targetOrgId || ownerHomeOrgId;
+  if (editGoal.userId !== ownerId || !editGoal.organizationId) return ownerHomeOrgId;
+  if (allOrgs.length === 0) return editGoal.organizationId;
+  return isOrgInGoalScope(editGoal.organizationId, ownerId, ownerHomeOrgId, allOrgs)
+    ? editGoal.organizationId
+    : ownerHomeOrgId;
+}
+
 /** orgId 기준으로 상위 조직 체인 반환 (자신 포함, 아래→위 순서) */
 export function getOrgChain(orgId: string, allOrgs: Organization[]): Organization[] {
   const chain: Organization[] = [];
@@ -147,6 +191,11 @@ export function buildApprovalChain(
   return stages;
 }
 
+/** 그 결재 단계의 책임자가 목표 수행자 본인인지 */
+function stageHeldByOwner(goal: Pick<Goal, 'userId'>, stage: ApprovalStage): boolean {
+  return !!goal.userId && stage.userId === goal.userId;
+}
+
 /** 현재 처리 대기 중인 stage index (없으면 -1) */
 export function currentPendingStageIdx(goal: Goal, chain: ApprovalStage[]): number {
   if (chain.length === 0) return -1;
@@ -167,8 +216,11 @@ export function currentPendingStageIdx(goal: Goal, chain: ApprovalStage[]): numb
   if (goal.status === 'COMPLETED') {
     const tlIdx = chain.findIndex(s => s.role === 'TEAM_LEAD');
     if (tlIdx >= 0 && !goal.completionLeadApprovedBy) return tlIdx;
+    // 본부장 단계의 책임자가 수행자 본인이면 건너뛴다(팀장 역할 본부장이 산하 팀에 둔 본인 목표).
+    //   본인은 자기 목표를 확인할 수 없어, 이 단계에 머물면 임원 확인으로 넘어가지 못한다.
+    //   본부 직속 목표처럼 임원이 바로 확인한다 — 상세 화면(GoalDetailClient hqHeadIsOwner)과 같은 기준.
     const hqIdx = chain.findIndex(s => s.role === 'HQ_HEAD');
-    if (hqIdx >= 0 && !goal.completionHqApprovedBy) return hqIdx;
+    if (hqIdx >= 0 && !goal.completionHqApprovedBy && !stageHeldByOwner(goal, chain[hqIdx])) return hqIdx;
     const execIdx = chain.findIndex(s => s.role === 'EXEC');
     if (execIdx >= 0 && !goal.completionExecApprovedBy) return execIdx;
     const topIdx = chain.findIndex(s => s.role === 'TOP_EXEC');
@@ -447,6 +499,37 @@ export function computeSubmitterAutoApproval(params: {
     fields: { approvedBy: params.submitterId, approvedAt: now },
     stageRole: 'EXEC',
   };
+}
+
+/**
+ * 폼을 거치지 않는 상신(상세 화면 '상신', 목록 '재상신')의 결재 시작 상태.
+ *
+ * 폼 상신과 같은 계산(computeSubmitterAutoApproval)으로, 상신자가 그 목표의 결재자인 단계를 자동 승인한다.
+ *   예) 팀장 역할 본부장이 산하 팀에 등록한 본인 목표 — 결재선 첫 단계(본부장)가 본인이다.
+ *       '승인요청'으로만 올리면 본인은 자기 목표를 승인할 수 없고 임원은 본부장 확인 전이라 승인할 수 없어 결재가 멈춘다.
+ *
+ * 다만 보안 규칙(firestore.rules gSelfStage)이 소유자 본인 상신에 허용하는 범위까지만 적용한다:
+ * 팀장 역할의 본부장 단계. 그 밖의 결과(임원 단계 자동 승인 등)는 규칙이 저장을 거절하거나
+ * 종전 동작이 달라지므로, 종전처럼 '승인요청'으로 올린다.
+ */
+export function computeDirectSubmitApproval(params: {
+  goal: Pick<Goal, 'organizationId'>;
+  ownerRole: string | undefined;
+  allOrgs: Organization[];
+  submitterId: string;
+  submitterRole: string;
+  submitterOrgId: string | undefined;
+}): ReturnType<typeof computeSubmitterAutoApproval> {
+  const auto = computeSubmitterAutoApproval({
+    newOwnerOrgId: params.goal.organizationId,
+    newOwnerRole: params.ownerRole,
+    allOrgs: params.allOrgs,
+    submitterId: params.submitterId,
+    submitterRole: params.submitterRole,
+    submitterOrgId: params.submitterOrgId,
+  });
+  if (params.submitterRole === 'TEAM_LEAD' && auto.stageRole === 'HQ_HEAD') return auto;
+  return { status: 'PENDING_APPROVAL', fields: {}, stageRole: null };
 }
 
 /** 현재 사용자가 특정 목표의 결재 체인에서 담당하는 역할을 결정 */

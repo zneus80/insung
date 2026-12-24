@@ -5,7 +5,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import { Plus, Target, Trash2, Users, ChevronDown, ChevronRight, Calendar, Building2, Scale, Lock } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
-import { getMyScopeOrgIds } from '@/lib/approval-filters';
+import { getMyScopeOrgIds, computeDirectSubmitApproval, stageLabel } from '@/lib/approval-filters';
 import { getGoalsByUser, getGoalsByOrganization, getGoalsByOrganizations, getOrganizationsForYear, getAllUsers, getUser, updateGoal, deleteGoal, addGoalHistory } from '@/lib/firestore';
 import { notifyNextApprover } from '@/lib/goal-notifications';
 import { getWeightChangeRequest, submitWeightChangeRequest } from '@/lib/firestore';
@@ -321,24 +321,43 @@ function MyGoalsView() {
   }
 
   async function handleResubmit(goal: Goal) {
+    if (!userProfile) return;
     if (!confirm('승인 요청을 다시 제출하시겠습니까?')) return;
     try {
-      // 재상신은 결재를 처음부터 다시 — 반려 전 승인 기록 초기화
-      await updateGoal(goal.id, { status: 'PENDING_APPROVAL', ...clearedApprovalFields() } as unknown as Partial<Goal>);
-      if (userProfile) {
-        await addGoalHistory({ goalId: goal.id, changedBy: userProfile.id, changeType: 'STATUS_CHANGED', previousStatus: 'REJECTED', newStatus: 'PENDING_APPROVAL', comment: '재상신' });
-        try {
-          const [orgs, allUsers] = await Promise.all([getOrganizationsForYear(year), getAllUsers()]);
-          await notifyNextApprover({
-            goal: { ...goal, status: 'PENDING_APPROVAL' },
-            allOrgs: orgs,
-            allUsers,
-            fromUserId: userProfile.id,
-            fromUserName: userProfile.name,
-            action: 'SUBMIT',
-          });
-        } catch (err) { console.error('[알림] 재상신 알림 발송 실패:', err); }
-      }
+      // 상신자가 이 목표의 결재자인 단계는 자동 승인 — 폼 상신·상세 화면 상신과 같은 계산(computeDirectSubmitApproval).
+      //  팀장 역할 본부장이 산하 팀에 등록한 본인 목표는 결재선 첫 단계가 본인이라,
+      //  '승인요청'으로만 올리면 결재가 멈춘다. 그 외에는 종전대로 '승인요청'.
+      const [orgs, allUsers] = await Promise.all([getOrganizationsForYear(year), getAllUsers()]);
+      const auto = computeDirectSubmitApproval({
+        goal,
+        ownerRole: allUsers.find(u => u.id === goal.userId)?.role ?? userProfile.role,
+        allOrgs: orgs,
+        submitterId: userProfile.id,
+        submitterRole: userProfile.role,
+        submitterOrgId: userProfile.organizationId,
+      });
+      // 재상신은 결재를 처음부터 다시 — 반려 전 승인 기록 초기화 (자동 승인 기록은 비운 뒤에 덮어쓴다)
+      await updateGoal(goal.id, { status: auto.status, ...clearedApprovalFields(), ...auto.fields } as unknown as Partial<Goal>);
+      await addGoalHistory({
+        goalId: goal.id, changedBy: userProfile.id, changeType: 'STATUS_CHANGED',
+        previousStatus: 'REJECTED', newStatus: auto.status,
+        comment: '재상신' + (auto.stageRole ? ` (${stageLabel(auto.stageRole)} 단계 자동 승인)` : ''),
+      });
+      try {
+        await notifyNextApprover({
+          // 알림 기준 목표 = 저장 직후 상태(지난 승인 기록은 비우고 자동 승인 기록만 반영)
+          goal: {
+            ...goal, status: auto.status,
+            leadApprovedBy: undefined, hqApprovedBy: undefined, approvedBy: undefined, topApprovedBy: undefined,
+            ...auto.fields,
+          } as Goal,
+          allOrgs: orgs,
+          allUsers,
+          fromUserId: userProfile.id,
+          fromUserName: userProfile.name,
+          action: 'SUBMIT',
+        });
+      } catch (err) { console.error('[알림] 재상신 알림 발송 실패:', err); }
       toast.success('승인 요청을 제출했습니다.');
       loadMy();
     } catch { toast.error('오류가 발생했습니다.'); }

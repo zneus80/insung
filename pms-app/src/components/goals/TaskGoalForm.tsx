@@ -5,7 +5,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import { createGoal, updateGoal, getOrganizations, getAllUsers, createNotification, addGoalHistory } from '@/lib/firestore';
 import { notifyNextApprover, notifyAllChainParties } from '@/lib/goal-notifications';
-import { computeSubmitterAutoApproval, stageLabel } from '@/lib/approval-filters';
+import { computeSubmitterAutoApproval, resolveGoalOrgId, stageLabel } from '@/lib/approval-filters';
 import { recommendKpis } from '@/lib/ai-assistant';
 import type { Organization, GoalFieldChanges } from '@/types';
 import { Button } from '@/components/ui/button';
@@ -159,14 +159,21 @@ export default function TaskGoalForm({
       // 수행자 결정 — 미선택 시 본인
       const effectiveOwnerId = ownerId || userProfile.id;
       const ownerUser = users.find(u => u.id === effectiveOwnerId);
-      // 신규 작성 + 산하 팀 지정 시 그 팀을 목표 소속으로 고정(겸직 팀장의 산하 팀 핵심목표 등록).
-      // 그 외에는 수행자의 소속 조직 기준.
-      const ownerOrgId = (targetOrgId && !isEdit)
-        ? targetOrgId
-        : (ownerUser?.organizationId ?? userProfile.organizationId);
+      // 목표 소속 조직.
+      //  · 신규: 산하 팀 탭에서 추가하면 그 팀(겸직 팀장·본부장의 산하 팀 핵심목표 등록), 아니면 수행자의 주 소속.
+      //  · 수정: 수행자가 그대로면 기존 소속 유지(산하 팀에 등록한 목표가 수정·재상신만으로 주 소속으로 옮겨져
+      //          결재선·팀 탭·주간보고 연동이 바뀌던 문제 방지), 수행자를 바꾸면 새 수행자의 주 소속.
+      //    세부 기준은 resolveGoalOrgId 참조. 아래 연관 조직·자동 승인·알림이 모두 이 값을 기준으로 한다.
+      const ownerOrgId = resolveGoalOrgId({
+        editGoal,
+        targetOrgId,
+        ownerId: effectiveOwnerId,
+        ownerHomeOrgId: ownerUser?.organizationId ?? userProfile.organizationId,
+        allOrgs,
+      });
       // collaboratorIds 에서 수행자 자신·중복 제거
       const cleanedCollaborators = collaboratorIds.filter(id => id !== effectiveOwnerId);
-      // 연관 조직 — 수행자 organizationId + collaborator 들의 organizationId 합집합
+      // 연관 조직 — 목표 소속 조직 + collaborator 들의 organizationId 합집합
       const collaboratorOrgIds = cleanedCollaborators
         .map(id => users.find(u => u.id === id)?.organizationId)
         .filter((v): v is string => !!v);
@@ -493,7 +500,7 @@ export default function TaskGoalForm({
           ...payload,
           status: submitStatus,
           userId: effectiveOwnerId,                       // v0.76: 수행자가 owner — 본인 또는 지정된 사용자
-          organizationId: ownerOrgId,                     // 수행자의 소속 조직 기준
+          organizationId: ownerOrgId,                     // 목표 소속 조직(위 resolveGoalOrgId 기준)
           cycleYear: activeYear,
           ...(!isDraft ? autoApproval.fields : {}),
         });
