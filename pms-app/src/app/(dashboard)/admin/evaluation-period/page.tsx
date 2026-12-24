@@ -16,6 +16,7 @@ import { ko } from 'date-fns/locale';
 import { CalendarDays, Eye, Building2 } from 'lucide-react';
 import { seedIndividualEvaluations, getOrgEvalPublish, setOrgEvalPublish, getAllUsers, getAllIndividualEvaluations } from '@/lib/firestore';
 import { isEvalExcluded } from '@/lib/eval-exclusion';
+import { isCeoWriter } from '@/lib/ceo-viewer';
 
 interface EvalPeriod {
   year: number;
@@ -42,7 +43,7 @@ function EvaluationPeriodContent() {
   const CURRENT_YEAR = selectedYear ?? activeYear;   // 선택연도(미선택 시 활성연도)
   // 공개 권한: 개인평가 공개 = HR마스터 전용(개인등급은 HR마스터/CEO만 열람), 조직평가 공개 = HR마스터·CEO(§6-1, 보안 규칙과 동일).
   const isHrMaster = !!userProfile?.isHrMaster;
-  const canPublishOrg = isHrMaster || userProfile?.role === 'CEO';
+  const canPublishOrg = isHrMaster || isCeoWriter(userProfile);   // 조회 권한 계정 제외(규칙 orgEvalPublish 와 같은 기준)
   const [period, setPeriod] = useState<EvalPeriod | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);

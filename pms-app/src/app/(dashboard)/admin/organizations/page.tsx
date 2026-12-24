@@ -91,7 +91,7 @@ function buildOrgTree(orgs: Organization[]): OrgTreeNode[] {
 
 export default function OrganizationsPage() {
   return (
-    <AuthGuard allowedRoles={['CEO']} requireHrAdmin>
+    <AuthGuard allowedRoles={['CEO']} requireHrAdmin denyCeoViewer>
       <OrganizationsContent />
     </AuthGuard>
   );

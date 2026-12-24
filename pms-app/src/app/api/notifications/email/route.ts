@@ -16,6 +16,7 @@ import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-a
 import { getFirestore } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import nodemailer, { type Transporter } from 'nodemailer';
+import { isCeoWriter } from '@/lib/ceo-viewer';
 
 function getAdminApp() {
   if (getApps().length > 0) return getApp();
@@ -91,8 +92,9 @@ export async function POST(req: NextRequest) {
     if (!c || c.isActive === false) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
 
     // 초대 메일은 HR관리자·HR마스터·CEO 만 발송 가능
+    //  (CEO 는 쓰기 자격이 있는 최고관리자만 — 조회 권한 계정은 초대장을 만들 수 없으므로 초대 메일도 보낼 수 없다, 2026-12-24)
     if (isInvite) {
-      const allowed = !!c && (c.isHrAdmin === true || c.isHrMaster === true || c.role === 'CEO');
+      const allowed = !!c && (c.isHrAdmin === true || c.isHrMaster === true || isCeoWriter(c));
       if (!allowed) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
     }
 

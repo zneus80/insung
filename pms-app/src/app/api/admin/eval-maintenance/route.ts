@@ -7,7 +7,7 @@ export const dynamic = 'force-dynamic';
  * 평가 대상자 등록·자기평가 수정요청 처리는 HR관리자의 정상 업무이고, 이 작업들은 평가 문서의
  * '조직·열람 목록·상태'를 고쳐야 한다. 그래서 내용은 돌려주지 않고 필요한 필드만 서버가 대신 고친다.
  *
- * 인증: Authorization: Bearer <Firebase ID Token> — HR관리자·HR마스터·CEO
+ * 인증: Authorization: Bearer <Firebase ID Token> — HR관리자·HR마스터·CEO(조회 권한 isCeoViewer 계정 제외)
  * body.op:
  *   recomputeUser        { userId }                  사용자 평가 문서 4종의 열람 목록 재계산
  *   recomputeOrgTree     { orgId }                   조직과 산하 조직 소속 전원 재계산
@@ -23,6 +23,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, FieldValue, type Firestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
+import { isCeoWriter } from '@/lib/ceo-viewer';
 
 function getAdminApp() {
   if (getApps().length > 0) return getApp();
@@ -107,7 +108,8 @@ export async function POST(req: NextRequest) {
 
     const me = (await db.collection('users').doc(uid).get()).data();
     if (!me || me.isActive === false) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
-    const allowed = me.isHrAdmin === true || me.isHrMaster === true || me.role === 'HR_ADMIN' || me.role === 'CEO';
+    // 최고관리자는 '쓰기 자격이 있는 최고관리자'만 — 조회 권한(isCeoViewer) 계정은 평가 문서를 고치는 이 경로를 쓸 수 없다(2026-12-24)
+    const allowed = me.isHrAdmin === true || me.isHrMaster === true || me.role === 'HR_ADMIN' || isCeoWriter(me);
     if (!allowed) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
 
     const body = await req.json().catch(() => ({}));

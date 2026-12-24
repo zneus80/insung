@@ -18,6 +18,7 @@ import { Plus, Pencil, UserX, Download, Upload, AlertCircle, Trash2, Mail, Copy,
 import { toast } from 'sonner';
 import type { User, Organization, UserRole } from '@/types';
 import { auth } from '@/lib/firebase';
+import { isCeoWriter } from '@/lib/ceo-viewer';
 
 /** 특권 admin API 호출용 — Firebase ID 토큰 Authorization 헤더 */
 async function adminAuthHeaders(): Promise<Record<string, string>> {
@@ -48,7 +49,7 @@ const ROLE_COLOR: Record<UserRole, string> = {
 
 export default function UsersPage() {
   return (
-    <AuthGuard allowedRoles={['CEO']} requireHrAdmin>
+    <AuthGuard allowedRoles={['CEO']} requireHrAdmin denyCeoViewer>
       <UsersContent />
     </AuthGuard>
   );
@@ -333,7 +334,8 @@ function UsersContent() {
 
   // HR 마스터·최고관리자 계정은 HR 마스터·최고관리자만 수정·비활성화할 수 있다(보안 규칙과 동일).
   //  화면에서 먼저 막지 않으면 목표 이관 같은 앞 단계가 실행된 뒤 저장만 거부된다.
-  const isTopAdmin = !!userProfile?.isHrMaster || userProfile?.role === 'CEO';
+  //  최고관리자는 '쓰기 자격이 있는 최고관리자'만(조회 권한 계정 제외 — 규칙 isCeoWriter 와 같은 기준, 2026-12-24)
+  const isTopAdmin = !!userProfile?.isHrMaster || isCeoWriter(userProfile);
   const isProtectedAccount = (u: User) => !isTopAdmin && (!!u.isHrMaster || u.role === 'CEO');
   const PROTECTED_MSG = 'HR 마스터·최고관리자 계정은 HR 마스터만 수정할 수 있습니다.';
 
@@ -1132,7 +1134,7 @@ function UsersContent() {
                 //  - CEO (단, 시스템에 마스터가 아직 없을 때 한정 — 부트스트랩용)
                 const isMaster = !!userProfile?.isHrMaster;
                 const noMasterExists = !users.some(u => u.isHrMaster);
-                const isBootstrapCEO = userProfile?.role === 'CEO' && noMasterExists;
+                const isBootstrapCEO = isCeoWriter(userProfile) && noMasterExists;
                 const canManageHrRoles = isMaster || isBootstrapCEO;
                 return (
                   <>

@@ -61,6 +61,9 @@ function AssistantContent() {
   const [asking, setAsking] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   // AI 평가기준 편집 (HR마스터)
+  //  평가기준 수정은 HR 마스터만(2026-12-24 결정 — 보안 규칙 systemSettings 도 같은 기준). 이 화면은 최고관리자·임원도
+  //  들어오므로, HR 마스터가 아니면 기준을 읽기만 하게 한다(종전에는 고칠 수 있어 보이고 HR 권한이 없으면 저장만 실패했다).
+  const canEditCriteria = !!userProfile?.isHrMaster;
   const [showCriteria, setShowCriteria] = useState(false);
   const [criteriaText, setCriteriaText] = useState('');
   const [criteriaSaving, setCriteriaSaving] = useState(false);
@@ -77,6 +80,7 @@ function AssistantContent() {
 
   async function saveCriteria() {
     if (!userProfile) return;
+    if (!canEditCriteria) { toast.error('AI 평가기준은 HR 마스터만 수정할 수 있습니다.'); return; }
     const lines = criteriaText.split('\n').map(l => l.replace(/\s+$/, '')).filter(l => l.trim().length > 0);
     if (lines.length === 0) { toast.error('평가기준이 비어 있습니다.'); return; }
     setCriteriaSaving(true);
@@ -94,6 +98,7 @@ function AssistantContent() {
   }
 
   function resetCriteriaToDefault() {
+    if (!canEditCriteria) return;
     setCriteriaText(EVAL_CRITERIA_BODY.join('\n'));
     toast.info('기본값을 불러왔습니다. 저장해야 적용됩니다.');
   }
@@ -356,7 +361,8 @@ function AssistantContent() {
             <button onClick={() => setShowCriteria(v => !v)}
               className="w-full px-4 py-2.5 flex items-center gap-2 hover:bg-gray-50 transition-colors">
               <SlidersHorizontal className="h-4 w-4 text-gray-500" />
-              <span className="text-sm font-semibold text-gray-700">AI 평가기준 설정</span>
+              <span className="text-sm font-semibold text-gray-700">{canEditCriteria ? 'AI 평가기준 설정' : 'AI 평가기준'}</span>
+              {!canEditCriteria && <span className="text-[11px] rounded-full px-2 py-0.5 bg-gray-100 text-gray-500">조회 전용</span>}
               <span className={cn('text-[11px] rounded-full px-2 py-0.5', criteriaCustom ? 'bg-violet-100 text-violet-700' : 'bg-gray-100 text-gray-500')}>
                 {criteriaCustom ? '사용자 지정' : '기본값'}
               </span>
@@ -367,17 +373,22 @@ function AssistantContent() {
                 <p className="text-xs text-gray-500">
                   AI 성과요약·챗봇이 순위·등급을 매길 때 적용하는 평가기준입니다. <b>한 줄에 한 항목</b>으로 작성하며, <code>【B. …】</code>처럼 대괄호로 시작하는 줄은 카테고리 제목입니다(가중치·데이터 해석·등급/분포·순위). 저장하면 다음 분석부터 즉시 반영됩니다. 회사 배경(A)·출력 형식·역할 정의 같은 시스템 골격은 자동 적용되며 편집 대상이 아닙니다.
                 </p>
-                <Textarea value={criteriaText} onChange={e => setCriteriaText(e.target.value)}
-                  rows={16} className="font-mono text-xs leading-relaxed resize-y"
+                <Textarea value={criteriaText} onChange={e => { if (canEditCriteria) setCriteriaText(e.target.value); }}
+                  readOnly={!canEditCriteria}
+                  rows={16} className={cn('font-mono text-xs leading-relaxed resize-y', !canEditCriteria && 'bg-gray-50 text-gray-600 cursor-default')}
                   placeholder="- 평가기준 한 줄에 하나씩..." />
-                <div className="flex items-center justify-end gap-2">
-                  <Button size="sm" variant="ghost" onClick={resetCriteriaToDefault} disabled={criteriaSaving} className="gap-1.5 text-gray-600">
-                    <RotateCcw className="h-3.5 w-3.5" /> 기본값 불러오기
-                  </Button>
-                  <Button size="sm" onClick={saveCriteria} disabled={criteriaSaving} className="gap-1.5 bg-violet-600 hover:bg-violet-700">
-                    {criteriaSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}저장
-                  </Button>
-                </div>
+                {canEditCriteria ? (
+                  <div className="flex items-center justify-end gap-2">
+                    <Button size="sm" variant="ghost" onClick={resetCriteriaToDefault} disabled={criteriaSaving} className="gap-1.5 text-gray-600">
+                      <RotateCcw className="h-3.5 w-3.5" /> 기본값 불러오기
+                    </Button>
+                    <Button size="sm" onClick={saveCriteria} disabled={criteriaSaving} className="gap-1.5 bg-violet-600 hover:bg-violet-700">
+                      {criteriaSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}저장
+                    </Button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-gray-400 text-right">평가기준은 HR 마스터만 수정할 수 있습니다.</p>
+                )}
               </div>
             )}
           </div>

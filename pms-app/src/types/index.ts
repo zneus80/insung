@@ -67,6 +67,9 @@ export interface User {
    *  - 각자대표 보좌·내부감사·회장 모니터링 등 read-only 모니터링 용도.
    *  - role 과 독립적으로 부여 (예: 팀원 + isCeoViewer).
    *  - 평가 등급 확정·조직 등급 변경 등 권한 없음.
+   *  - (2026-12-24) 이 표시가 있으면 최고관리자(role CEO) 자격의 쓰기가 화면·서버·보안 규칙 모두에서 막힌다
+   *    — 판정은 lib/ceo-viewer.ts(isCeoWriter), 규칙 isCeoWriter(). 표시가 없거나 정확히 false 일 때만 쓰기 자격을 인정한다.
+   *  - 자료 읽기는 role 이 CEO 인 계정에서만 최고관리자 범위로 열린다(표시만으로는 규칙·서버의 읽기 범위가 넓어지지 않는다).
    */
   isCeoViewer?: boolean;
   isActingLead?: boolean;   // 팀장대행 — role === TEAM_LEAD 인 경우에만 유효, 정식 팀장은 false/undefined

@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 import { signOut } from '@/lib/auth';
 import { toast } from 'sonner';
+import { isCeoWriter } from '@/lib/ceo-viewer';
 import type { UserRole } from '@/types';
 
 interface AuthGuardProps {
@@ -12,27 +13,38 @@ interface AuthGuardProps {
   allowedRoles?: UserRole[];
   requireHrAdmin?: boolean;   // true면 isHrAdmin 사용자도 접근 가능
   requireHrMaster?: boolean;  // true면 isHrMaster 사용자만 접근 가능 (마스터 전용)
+  /**
+   * 관리(쓰기) 화면 표시 — true 면 allowedRoles 의 CEO 를 '쓰기 자격이 있는 최고관리자'로만 인정한다.
+   * '최고관리자 조회 권한'(isCeoViewer) 계정은 최고관리자 자격으로 들어올 수 없다(HR 권한이 따로 있으면 그 자격으로 통과).
+   * 사용자 관리·조직 관리처럼 화면 전체가 쓰기 기능인 곳에 쓴다 — 규칙(isCeoWriter)·서버와 같은 기준. (2026-12-24)
+   */
+  denyCeoViewer?: boolean;
 }
 
-function canAccess(
+// (시험에서 직접 부르려고 내보낸다 — 화면에서는 아래 AuthGuard 만 쓴다)
+export function canAccess(
   profile: { role: UserRole; isHrAdmin?: boolean; isHrMaster?: boolean; isCeoViewer?: boolean } | null,
   allowedRoles?: UserRole[],
   requireHrAdmin?: boolean,
   requireHrMaster?: boolean,
+  denyCeoViewer?: boolean,
 ): boolean {
   if (!profile) return false;
   if (!allowedRoles && !requireHrAdmin && !requireHrMaster) return true;
-  const roleOk = !!allowedRoles && allowedRoles.includes(profile.role);
+  // 관리 화면: 최고관리자 역할이어도 조회 권한 표시가 있으면 역할 자격을 인정하지 않는다
+  const ceoBlocked = !!denyCeoViewer && profile.role === 'CEO' && !isCeoWriter(profile);
+  const roleOk = !!allowedRoles && allowedRoles.includes(profile.role) && !ceoBlocked;
   const hrOk = !!requireHrAdmin && !!profile.isHrAdmin;
   const masterOk = !!requireHrMaster && !!profile.isHrMaster;
   // CEO Viewer — CEO 가 통과하는 페이지(allowedRoles 에 CEO 포함) 는 같이 통과 (read-only 모드, 화면에서 write 차단)
-  const ceoViewerOk = !!profile.isCeoViewer && !!allowedRoles && allowedRoles.includes('CEO');
+  //  (관리 화면 denyCeoViewer 에서는 조회 권한만으로 통과시키지 않는다)
+  const ceoViewerOk = !denyCeoViewer && !!profile.isCeoViewer && !!allowedRoles && allowedRoles.includes('CEO');
   return roleOk || hrOk || masterOk || ceoViewerOk;
 }
 
 const IS_MOCK = process.env.NEXT_PUBLIC_MOCK_AUTH === 'true';
 
-export default function AuthGuard({ children, allowedRoles, requireHrAdmin, requireHrMaster }: AuthGuardProps) {
+export default function AuthGuard({ children, allowedRoles, requireHrAdmin, requireHrMaster, denyCeoViewer }: AuthGuardProps) {
   const { firebaseUser, userProfile, loading } = useAuth();
   const router = useRouter();
 
@@ -54,10 +66,10 @@ export default function AuthGuard({ children, allowedRoles, requireHrAdmin, requ
       return;
     }
 
-    if ((allowedRoles || requireHrAdmin || requireHrMaster) && userProfile && !canAccess(userProfile, allowedRoles, requireHrAdmin, requireHrMaster)) {
+    if ((allowedRoles || requireHrAdmin || requireHrMaster) && userProfile && !canAccess(userProfile, allowedRoles, requireHrAdmin, requireHrMaster, denyCeoViewer)) {
       router.replace('/dashboard');
     }
-  }, [isAuthenticated, userProfile, loading, allowedRoles, requireHrAdmin, requireHrMaster, router]);
+  }, [isAuthenticated, userProfile, loading, allowedRoles, requireHrAdmin, requireHrMaster, denyCeoViewer, router]);
 
   if (loading) {
     return (
@@ -69,7 +81,7 @@ export default function AuthGuard({ children, allowedRoles, requireHrAdmin, requ
 
   if (!isAuthenticated) return null;
 
-  if ((allowedRoles || requireHrAdmin || requireHrMaster) && userProfile && !canAccess(userProfile, allowedRoles, requireHrAdmin, requireHrMaster)) {
+  if ((allowedRoles || requireHrAdmin || requireHrMaster) && userProfile && !canAccess(userProfile, allowedRoles, requireHrAdmin, requireHrMaster, denyCeoViewer)) {
     return null;
   }
 
