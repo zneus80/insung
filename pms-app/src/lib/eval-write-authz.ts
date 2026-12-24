@@ -1,7 +1,7 @@
 import type { Organization } from '@/types';
 import { getEffectiveEvalRole, getDescendantOrgIds } from './approval-filters';
 import { isEvalUnitOrg, nearestEvalUnitId, leadsAnyEvalUnit } from './org-eval';
-import { isUnder6mAtYearEnd } from './tenure';
+import { isEvalExcluded } from './eval-exclusion';
 
 /**
  * 개인평가 '쓰기' 권한 판정 — 서버(/api/evaluation/grade)가 사용한다.
@@ -20,6 +20,8 @@ export interface EvalPerson {
   organizationId?: string | null;
   isActive?: boolean;
   hireDate?: string | null;
+  /** 휴직 처리 여부 — 켜져 있으면 평가 제외(lib/eval-exclusion.ts) */
+  isOnLeave?: boolean;
   name?: string;
 }
 
@@ -41,7 +43,7 @@ export interface EvalWriteCtx {
   confirmRoleOfUnit(unitId: string): ConfirmRole | null;
   /** 대상자가 속한 평가 단위 id(소속 조직에서 위로 가장 가까운 단위) */
   unitOf(target: EvalPerson): string | null;
-  /** 평가 단위의 평가 대상자 — 활성 팀원·팀장(화면 명단과 동일). exempt 는 하반기 입사자(등급 배정·확정 제외) */
+  /** 평가 단위의 평가 대상자 — 활성 팀원·팀장(화면 명단과 동일). exempt 는 평가 제외 대상(휴직자·하반기 입사자 — 등급 배정·확정 제외) */
   membersOfUnit(unitId: string, year: number): { person: EvalPerson; exempt: boolean }[];
 }
 
@@ -127,7 +129,7 @@ export function buildEvalWriteCtx(actor: EvalPerson, allOrgs: Organization[], us
     unitOf: target => unitOfOrg(target.organizationId),
     membersOfUnit: (unitId, year) => users
       .filter(u => !!u.isActive && (u.role === 'MEMBER' || u.role === 'TEAM_LEAD') && unitOfOrg(u.organizationId) === unitId)
-      .map(person => ({ person, exempt: isUnder6mAtYearEnd(person.hireDate, year) })),
+      .map(person => ({ person, exempt: isEvalExcluded(person, year) })),
   };
 }
 

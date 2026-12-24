@@ -15,6 +15,21 @@ function adminApp() {
   return initializeApp({ credential: cert(JSON.parse(raw) as ServiceAccount) });
 }
 
+/**
+ * HR 마스터만 다룰 수 있는 계정인가 — HR 관리자(마스터 아님)가 비밀번호 초기화·삭제를 할 수 없는 대상.
+ *  · HR 마스터, 최고관리자(role CEO), CEO 조회 권한(isCeoViewer) 계정
+ *    — HR 관리자가 이 계정들의 비밀번호를 초기화하면 그 계정으로 로그인해 상위 권한·전사 평가 등급을 얻게 된다.
+ *  · HR 관리자 계정(isHrAdmin, 옛 role HR_ADMIN)
+ *    — HR 권한의 부여·해제는 HR 마스터의 일이고, 관리자끼리 서로의 계정으로 로그인하면 누가 한 일인지 가릴 수 없다.
+ *  · 표시 값이 false 가 아니면 모두 해당 계정으로 취급한다(true 가 아닌 값으로 검사를 비켜 가는 것 차단)
+ */
+export function isMasterOnlyAccount(u: Record<string, unknown> | null | undefined): boolean {
+  if (!u) return false;
+  const flagged = (v: unknown) => v !== undefined && v !== null && v !== false;
+  return flagged(u.isHrMaster) || flagged(u.isCeoViewer) || flagged(u.isHrAdmin)
+    || u.role === 'CEO' || u.role === 'HR_ADMIN';
+}
+
 export type AuthResult =
   | { ok: true; uid: string; isHrAdmin: boolean; isHrMaster: boolean; name: string }
   | { ok: false; status: number; error: string };

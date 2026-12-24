@@ -72,6 +72,9 @@ export default function SelfEvalPage() {
   const locked = isYearLocked(year);
   // 하반기 입사자(평가연도 말 기준 입사 6개월 미만) — 해당 연도 자기평가 대상 아님
   const ineligible = !!userProfile && isUnder6mAtYearEnd(userProfile.hireDate, year);
+  // 휴직 처리된 사람(사용자 관리 '휴직 처리') — 평가 제외. 이미 작성한 내용은 그대로 보이되 저장·제출은 할 수 없다.
+  //  복직 처리되면 다시 작성할 수 있다. (판정 기준: lib/eval-exclusion.ts)
+  const onLeave = !!userProfile?.isOnLeave;
 
   const [goals, setGoals] = useState<Goal[]>([]);       // 완료 핵심목표
   const [abandoned, setAbandoned] = useState<Goal[]>([]); // 포기 확정 핵심목표 (배지·제목만)
@@ -95,7 +98,7 @@ export default function SelfEvalPage() {
   const [showEditRequestInput, setShowEditRequestInput] = useState(false);
   const [editRequestInputValue, setEditRequestInputValue] = useState('');
 
-  const readOnly = locked || status === 'SUBMITTED' || ineligible;
+  const readOnly = locked || status === 'SUBMITTED' || ineligible || onLeave;
 
   const load = useCallback(async () => {
     if (!userProfile) return;
@@ -224,6 +227,7 @@ export default function SelfEvalPage() {
   async function handleSave(submit: boolean) {
     if (!userProfile) return;
     if (ineligible) { toast.error('하반기 입사자(입사 6개월 미만)는 자기평가 대상이 아닙니다.'); return; }
+    if (onLeave) { toast.error('휴직 처리되어 인사평가 대상에서 제외된 상태입니다. 자기평가를 저장·제출할 수 없습니다.'); return; }
     if (locked) { toast.error(`${year}년은 확정된 연도입니다.`); return; }
     setSaving(true);
     try {
@@ -353,6 +357,12 @@ export default function SelfEvalPage() {
           {locked && (
             <div className="flex items-center gap-2 rounded-lg border border-gray-300 bg-gray-100 px-4 py-2.5 text-sm text-gray-600">
               <Lock className="h-4 w-4 shrink-0 text-gray-500" /><span><b>{year}년</b>은 확정된 연도입니다. 조회만 가능합니다.</span>
+            </div>
+          )}
+          {onLeave && !locked && (
+            <div className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50 px-4 py-2.5 text-sm text-sky-800">
+              <AlertCircle className="h-4 w-4 shrink-0 text-sky-600 mt-0.5" />
+              <span><b>휴직 처리</b>되어 {year}년 인사평가 대상에서 제외된 상태입니다. 작성한 내용은 조회만 가능하며, 복직 처리되면 다시 작성·제출할 수 있습니다. (문의: HR 담당자)</span>
             </div>
           )}
 
@@ -493,7 +503,7 @@ export default function SelfEvalPage() {
                 )
               )}
             </div>
-          ) : !locked && (
+          ) : !locked && !onLeave && (
             <div className="space-y-2">
               {beforePeriod && <EvalPeriodNotice startDate={startDate} />}
               <div className="flex justify-end gap-2">

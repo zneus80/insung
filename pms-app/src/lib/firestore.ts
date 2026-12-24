@@ -1310,6 +1310,11 @@ export async function assignEvalGrade(
   await callEvalWrite({ op: 'assign', userId, year, ...input });
 }
 
+/** 등급 배정 해제 (평가등급확정 화면) — 확정 전까지. 등급만 지우고 의견은 남는다(가득 찬 등급의 자리를 비울 때 사용). */
+export async function unassignEvalGrade(userId: string, year: number): Promise<void> {
+  await callEvalWrite({ op: 'unassign', userId, year });
+}
+
 /** 평가 단위 확정 — 평가완료(SOLE)·본부 확정(UNIT)·최종 확정(FINAL). 대상자 전원을 한 번에 처리한다. */
 export async function confirmEvalUnit(
   unitId: string,

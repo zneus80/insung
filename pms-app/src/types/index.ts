@@ -51,8 +51,17 @@ export interface User {
   // - isActive=false && wasActivated=true: 비활성화(과거 활성→차단)
   // - isActive=false && wasActivated!==true: 초대 대기
   wasActivated?: boolean;
+  /**
+   * 휴직 처리 — 사용자 관리에서 HR 이 켜고 끈다(휴직 처리/복직 처리). 켜져 있는 동안 인사평가 대상에서 제외된다
+   * (자기평가 제출·등급 추천·등급 배정·평가 단위 확정 인원·조직별 평가 인원). 계정·목표·주간업무는 그대로다.
+   * 판정은 lib/eval-exclusion.ts 한곳에서 한다. (2026-12-24)
+   */
+  isOnLeave?: boolean;
+  /** 휴직·복직 처리 시각과 처리자 — 누가 언제 바꿨는지 남긴다 */
+  leaveChangedAt?: Date;
+  leaveChangedBy?: string;
   isHrAdmin?: boolean;      // HR 관리자 권한 (역할과 독립적으로 부여)
-  isHrMaster?: boolean;     // HR 마스터 권한 (마스터 전용 기능: 평가이력관리·등급설정·권한부여·백업·비밀번호초기화). 마스터=true 면 isHrAdmin 도 자동 true.
+  isHrMaster?: boolean;     // HR 마스터 권한 (마스터 전용 기능: 평가이력관리·등급설정·권한부여·백업, HR 권한 계정·최고관리자 계정의 비밀번호 초기화·삭제). 마스터=true 면 isHrAdmin 도 자동 true.
   /**
    * CEO Viewer 권한 — CEO 가 보는 모든 화면 read 가능, 모든 write·확정 차단.
    *  - 각자대표 보좌·내부감사·회장 모니터링 등 read-only 모니터링 용도.
@@ -687,6 +696,7 @@ export type AuditLogAction =
   | 'BACKUP_RESTORE'     // 백업 복원 (전체 덮어쓰기)
   | 'BACKUP_FAILED'      // 백업 실패 (자동 감지 — D-4)
   | 'USER_DELETE'        // 사용자 삭제
+  | 'USER_LEAVE_CHANGE'  // 휴직·복직 처리 (인사평가 대상 제외/복귀)
   | 'EVAL_GRADE_CHANGE'  // 평가 등급 변경 — 핵심 확정 이벤트 (D-3)
   | 'READ_ANOMALY_DETECTED'  // 평가 데이터 대량 read 이상 탐지
   | 'PRIVILEGE_CHANGE_DETECTED'  // 사용자 역할·HR 권한·조직 책임자 변경 감지 (자동 스캔)

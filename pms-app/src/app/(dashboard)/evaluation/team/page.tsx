@@ -27,6 +27,7 @@ import {
 } from '@/lib/firestore';
 import type { Organization, OrganizationEvaluation } from '@/types';
 import { notifyEvalReviewer } from '@/lib/eval-notifications';
+import { evalExclusionReason, evalExclusionText, isEvalExcluded } from '@/lib/eval-exclusion';
 import { approverTitle } from '@/lib/approval-filters';
 import { compareUserByRoleHire } from '@/lib/user-sort';
 import { getPmIds, getPerformerIds } from '@/lib/innovation';
@@ -368,6 +369,9 @@ function TeamLeadEvalView() {
   async function handleSubmitOpinion(memberId: string) {
     if (!userProfile) return;
     if (locked) { toast.error(`${year}년은 확정된 연도입니다. 평가 의견 제출/수정이 불가합니다.`); return; }
+    // 평가 제외 대상(휴직자·하반기 입사자)에게는 등급 추천을 내지 않는다 — 서버도 같은 기준으로 거절한다
+    const exclusion = evalExclusionReason(members.find(m => m.id === memberId), year);
+    if (exclusion) { toast.error(`평가 제외 대상입니다. (${evalExclusionText(exclusion, year)})`); return; }
     if (!isMemberReadyForEval(memberId)) { toast.error('평가 대상자가 자기평가와 육성면담서를 모두 제출해야 의견을 제출할 수 있습니다.'); return; }
     const op = opinions[memberId];
     if (!op?.grade) { toast.error('등급 의견을 선택해주세요.'); return; }
@@ -537,7 +541,8 @@ function TeamLeadEvalView() {
               <div className="flex gap-3 flex-wrap">
                 {GRADES.map(g => {
                   const quota = (myQuota[`quota${g}` as keyof DivisionGradeQuota] as number) ?? 0;
-                  const assignees = showCounts ? members.filter(m => opinions[m.id]?.grade === g) : [];
+                  // 평가 제외 대상(휴직자 등)에게 남아 있는 추천은 잔여 계산에 넣지 않는다
+                  const assignees = showCounts ? members.filter(m => opinions[m.id]?.grade === g && !isEvalExcluded(m, year)) : [];
                   const remaining = quota - assignees.length;
                   return (
                     <div key={g} className={cn(
@@ -585,7 +590,8 @@ function TeamLeadEvalView() {
           if (activeOrgTab && orgTabs.length > 0 && !orgTabs.some(o => o.id === activeOrgTab)) setActiveOrgTab(orgTabs[0].id);
           // 탭별 진척도
           function tabProgress(orgId: string) {
-            const list = membersByOrg[orgId] ?? [];
+            // 평가 제외 대상(휴직자·하반기 입사자)은 의견을 낼 대상이 아니므로 진척도에서 뺀다
+            const list = (membersByOrg[orgId] ?? []).filter(m => !isEvalExcluded(m, year));
             let done = 0;
             for (const m of list) {
               const ie = indivEvals[m.id];
@@ -673,9 +679,14 @@ function TeamLeadEvalView() {
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-gray-500">
                         <span>완료 <b className="text-green-600">{summary.completed}</b></span>
                         <span>진행 {summary.inProgress}</span>
-                        {submitted
-                          ? <span className="text-blue-600">· 자기평가 제출</span>
-                          : <span className="text-gray-300">· 미제출</span>}
+                        {(() => {
+                          // 평가 제외 대상(휴직자·하반기 입사자) — 미제출 대신 제외 표시
+                          const ex = evalExclusionReason(member, year);
+                          if (ex) return <span className="rounded-full bg-gray-100 px-2 py-0.5 font-medium text-gray-500">{ex === 'LEAVE' ? '휴직 · 평가 제외' : '평가 제외'}</span>;
+                          return submitted
+                            ? <span className="text-blue-600">· 자기평가 제출</span>
+                            : <span className="text-gray-300">· 미제출</span>;
+                        })()}
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                         {(() => { const t = computeSelfEvalTotal(reconcileSelfEval(se, goalsByMember[member.id])); return t != null && (
@@ -710,8 +721,12 @@ function TeamLeadEvalView() {
             const op = opinions[member.id] ?? { grade: '', comment: '' };
             const leadOp = leadOpinionByMember[member.id];
             // 평가 대상자가 자기평가·육성면담서를 모두 제출해야 의견 제출 가능
-            const ready = isMemberReadyForEval(member.id);
-            const notReadyTitle = !ready ? '평가 대상자가 자기평가·육성면담서를 모두 제출해야 의견을 제출할 수 있습니다.' : undefined;
+            //  평가 제외 대상(휴직자·하반기 입사자)은 제출 여부와 무관하게 입력하지 않는다
+            const exclusion = evalExclusionReason(member, year);
+            const ready = !exclusion && isMemberReadyForEval(member.id);
+            const notReadyTitle = exclusion
+              ? `평가 제외 대상입니다. (${evalExclusionText(exclusion, year)})`
+              : !ready ? '평가 대상자가 자기평가·육성면담서를 모두 제출해야 의견을 제출할 수 있습니다.' : undefined;
             return (
               <div className="rounded-xl border bg-white p-5 space-y-5">
                 <div className="flex items-center gap-2 border-b pb-3">
@@ -751,7 +766,12 @@ function TeamLeadEvalView() {
                         return `${myTitle} 등급 추천`;
                       })()}
                     </p>
-                    {!ready && (
+                    {exclusion && (
+                      <div className="rounded-lg bg-gray-50 border border-gray-200 px-3 py-2 text-xs text-gray-600">
+                        <b>평가 제외 대상</b>입니다. ({evalExclusionText(exclusion, year)} — 등급 추천·배정 대상에 포함되지 않습니다.)
+                      </div>
+                    )}
+                    {!exclusion && !ready && (
                       <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-700">
                         평가 대상자가 <b>자기평가·육성면담서</b>를 모두 제출해야 의견을 제출할 수 있습니다.
                         (자기평가 {selfEvals[member.id]?.status === 'SUBMITTED' ? '제출✓' : '미제출'} · 육성면담서 {mentoringForms[member.id]?.status === 'SUBMITTED' ? '제출✓' : '미제출'})

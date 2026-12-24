@@ -14,7 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import AuthGuard from '@/components/layout/AuthGuard';
 import ReauthModal from '@/components/auth/ReauthModal';
-import { Plus, Pencil, UserX, Download, Upload, AlertCircle, Trash2, Mail, Copy, Check, UserCheck, KeyRound, ChevronUp, ChevronDown, ChevronsUpDown, Loader2 } from 'lucide-react';
+import { Plus, Pencil, UserX, Download, Upload, AlertCircle, Trash2, Mail, Copy, Check, UserCheck, KeyRound, ChevronUp, ChevronDown, ChevronsUpDown, Loader2, CirclePause, CirclePlay } from 'lucide-react';
 import { toast } from 'sonner';
 import type { User, Organization, UserRole } from '@/types';
 import { auth } from '@/lib/firebase';
@@ -337,6 +337,19 @@ function UsersContent() {
   const isProtectedAccount = (u: User) => !isTopAdmin && (!!u.isHrMaster || u.role === 'CEO');
   const PROTECTED_MSG = 'HR 마스터·최고관리자 계정은 HR 마스터만 수정할 수 있습니다.';
 
+  // 비밀번호 초기화·삭제 권한 — 서버(/api/admin/reset-password · delete-user)와 같은 기준.
+  //  · HR 관리자·HR 마스터가 실행한다(2026-12-24 — 종전에는 HR 마스터 전용).
+  //  · HR 권한 계정(HR 마스터·HR 관리자)·최고관리자·CEO 조회 계정은 HR 마스터만 다룬다
+  //    (HR 관리자가 상위 계정을 가로채거나, 관리자끼리 서로의 계정으로 로그인하는 것 차단 — lib/api-auth isMasterOnlyAccount).
+  //  · 최고관리자 role 만 있고 HR 권한이 없는 계정은 서버가 받지 않으므로 버튼을 보이지 않는다.
+  const iAmHrMaster = !!userProfile?.isHrMaster;
+  const iAmHr = iAmHrMaster || !!userProfile?.isHrAdmin;
+  const isMasterOnlyAccount = (u: User) =>
+    !!u.isHrMaster || !!u.isHrAdmin || !!u.isCeoViewer || u.role === 'CEO' || (u.role as string) === 'HR_ADMIN';
+  const canResetPassword = (u: User) => iAmHr && (iAmHrMaster || !isMasterOnlyAccount(u));
+  const canDeleteUser = (u: User) => iAmHr && (iAmHrMaster || (!isMasterOnlyAccount(u) && u.id !== userProfile?.id));
+  const MASTER_ONLY_MSG = 'HR 권한 계정(HR 마스터·HR 관리자)과 최고관리자 계정은 HR 마스터만 처리할 수 있습니다.';
+
   // 초대 방식: Firestore에 정보만 저장 (isActive: false)
   async function handleSave() {
     if (!form.name) { toast.error('이름을 입력하세요.'); return; }
@@ -498,6 +511,7 @@ function UsersContent() {
   }
 
   async function handleResetPassword(user: User) {
+    if (!canResetPassword(user)) { toast.error(MASTER_ONLY_MSG); return; }
     if (!confirm(`${user.name}님의 비밀번호를 공통 초기 비밀번호로 초기화하시겠습니까?
 초기화 후 첫 로그인 때 본인이 새 비밀번호로 바꿔야 합니다.`)) return;
     // 본인 재인증 후 실행 (D-2)
@@ -512,14 +526,7 @@ function UsersContent() {
         const resetJson = await res.json();
         if (!res.ok) throw new Error(resetJson.error);
         toast.success(`${user.name}님의 비밀번호가 초기화되었습니다. (${resetJson.password ?? '공통 초기 비밀번호'}) 첫 로그인 때 변경하게 됩니다.`, { duration: 10000 });
-        if (userProfile) {
-          createAuditLog({
-            action: 'PASSWORD_RESET',
-            actorId: userProfile.id, actorName: userProfile.name,
-            targetId: user.id, targetName: user.name,
-            details: '재인증 완료 후 처리',
-          }).catch(err => console.error('[감사로그] 실패:', err));
-        }
+        // 감사 로그(PASSWORD_RESET)는 서버가 남긴다 — 화면을 거치지 않은 호출도 기록되도록(2026-12-24)
       } catch (e: any) {
         toast.error(`비밀번호 초기화 실패: ${e?.message}`);
       } finally {
@@ -557,6 +564,10 @@ function UsersContent() {
 
   async function handleDelete() {
     if (!deleteTarget || !userProfile) return;
+    if (!canDeleteUser(deleteTarget)) {
+      toast.error(deleteTarget.id === userProfile.id ? '본인 계정은 삭제할 수 없습니다.' : MASTER_ONLY_MSG);
+      return;
+    }
 
     // 활성 목표 갯수 + 이관 target 미리 파악
     const activeGoalCount = (() => {
@@ -595,10 +606,10 @@ function UsersContent() {
       const res = await fetch('/api/admin/delete-user', {
         method: 'POST',
         headers: await adminAuthHeaders(),
+        // 삭제자는 서버가 인증된 호출자로 기록한다(요청 값 아님)
         body: JSON.stringify({
           uid: deleteTarget.id,
           email: deleteTarget.email,
-          deletedBy: userProfile.id,
           ...(forceDeleteGoals ? { forceDeleteGoals: true } : {}),
         }),
       });
@@ -620,14 +631,7 @@ function UsersContent() {
       } else if (result.transferTarget == null) {
         transferMsg = ' · 이관 대상자 없음 (모두 백업)';
       }
-      await createAuditLog({
-        action: 'USER_DELETE',
-        actorId: userProfile.id,
-        actorName: userProfile.name,
-        targetId: deleteTarget.id,
-        targetName: deleteTarget.name,
-        details: `${deleteTarget.email} 삭제${summary ? ` (백업: ${summary})` : ''}${transferMsg}`,
-      });
+      // 감사 로그(USER_DELETE)는 서버가 남긴다 — 화면을 거치지 않은 호출도 기록되도록(2026-12-24)
       toast.success(
         `${deleteTarget.name}님이 삭제되었습니다.` +
         (summary ? ` (백업: ${summary})` : '') +
@@ -638,6 +642,41 @@ function UsersContent() {
     } catch (e: any) {
       toast.error(`삭제에 실패했습니다: ${e?.message ?? ''}`);
     } finally { setDeleting(false); }
+  }
+
+  // 휴직·복직 처리 — 휴직 표시가 켜져 있는 동안 인사평가 대상에서 제외된다(판정: lib/eval-exclusion.ts).
+  //  계정은 그대로 둔다(로그인·목표·주간업무 가능) — 로그인을 막는 '비활성화'와 다르다. 평가 대상인 팀원·팀장에게만 쓴다.
+  //  HR 관리자·HR 마스터만 실행한다(HR 권한 없는 최고관리자 계정에는 버튼을 보이지 않는다).
+  async function toggleLeave(user: User) {
+    if (!userProfile) return;
+    if (!iAmHr) { toast.error('휴직·복직 처리는 HR 관리자·HR 마스터만 할 수 있습니다.'); return; }
+    if (isProtectedAccount(user)) { toast.error(PROTECTED_MSG); return; }
+    const next = !user.isOnLeave;
+    const msg = next
+      ? `${user.name}님을 휴직 처리할까요?\n\n`
+        + `· 휴직 처리되어 있는 동안 인사평가 대상에서 제외됩니다.\n`
+        + `  (자기평가 제출, 팀장·본부장 등급 추천, 임원 등급 배정·확정, 조직별 평가 인원)\n`
+        + `· 계정·목표·주간업무는 그대로이고 로그인도 가능합니다.\n`
+        + `· 이미 최종 확정된 등급은 바뀌지 않습니다.\n`
+        + `· 배분표(등급별 인원)가 이미 확정된 조직은 인원이 자동으로 줄지 않습니다.\n`
+        + `  필요하면 조직평가인원관리에서 재조정하세요.\n\n`
+        + `복직 처리하면 다시 평가 대상이 됩니다.`
+      : `${user.name}님을 복직 처리할까요?\n\n다시 인사평가 대상에 포함됩니다.`;
+    if (!confirm(msg)) return;
+    try {
+      await updateUser(user.id, { isOnLeave: next, leaveChangedAt: new Date(), leaveChangedBy: userProfile.id });
+    } catch (e) {
+      toast.error(`처리에 실패했습니다: ${(e as { message?: string })?.message ?? ''}`);
+      return;
+    }
+    createAuditLog({
+      action: 'USER_LEAVE_CHANGE',
+      actorId: userProfile.id, actorName: userProfile.name,
+      targetId: user.id, targetName: user.name,
+      details: next ? '휴직 처리 (인사평가 대상 제외)' : '복직 처리 (인사평가 대상 복귀)',
+    }).catch(err => console.error('[감사로그] 실패:', err));
+    toast.success(next ? `${user.name}님을 휴직 처리했습니다. 인사평가 대상에서 제외됩니다.` : `${user.name}님을 복직 처리했습니다.`);
+    await load();
   }
 
   async function toggleActive(user: User) {
@@ -672,7 +711,9 @@ function UsersContent() {
           if (!u.isHrMaster) return false;
         } else if (u.role !== filterRole) return false;
       }
-      if (filterStatus !== 'ALL') {
+      if (filterStatus === 'leave') {
+        if (!u.isOnLeave) return false;
+      } else if (filterStatus !== 'ALL') {
         const st = u.isActive ? 'active' : u.wasActivated ? 'inactive' : 'pending';
         if (st !== filterStatus) return false;
       }
@@ -737,6 +778,7 @@ function UsersContent() {
             <option value="active">활성</option>
             <option value="pending">초대 대기</option>
             <option value="inactive">비활성화</option>
+            <option value="leave">휴직</option>
           </select>
           {/* 소속 필터 */}
           <select
@@ -852,6 +894,11 @@ function UsersContent() {
                   <td className="px-4 py-3 text-gray-500">{user.position ?? '-'}</td>
                   <td className="px-4 py-3 text-gray-500">{user.hireDate || '-'}</td>
                   <td className="px-4 py-3">
+                    {user.isOnLeave && (
+                      <span className="mr-1.5 inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-xs font-medium text-sky-700" title="휴직 처리됨 — 인사평가 대상에서 제외">
+                        <CirclePause className="h-3 w-3" /> 휴직
+                      </span>
+                    )}
                     {user.isActive ? (
                       <span className="text-xs text-green-600">활성</span>
                     ) : user.wasActivated ? (
@@ -885,8 +932,20 @@ function UsersContent() {
                         </>
                       ) : (
                         <>
-                          {userProfile?.isHrMaster && (
-                            <button onClick={() => handleResetPassword(user)} className="p-1.5 rounded hover:bg-gray-100" title="비밀번호 초기화 (HR 마스터 전용)">
+                          {/* 휴직·복직 처리(HR 관리자·마스터) — 평가 대상(팀원·팀장)만. 휴직 중에는 인사평가 대상에서 제외된다 */}
+                          {iAmHr && (user.role === 'MEMBER' || user.role === 'TEAM_LEAD' || user.isOnLeave) && (
+                            user.isOnLeave ? (
+                              <button onClick={() => toggleLeave(user)} className="p-1.5 rounded hover:bg-gray-100" title="복직 처리 (다시 인사평가 대상에 포함)">
+                                <CirclePlay className="h-3.5 w-3.5 text-sky-500" />
+                              </button>
+                            ) : (
+                              <button onClick={() => toggleLeave(user)} className="p-1.5 rounded hover:bg-gray-100" title="휴직 처리 (인사평가 대상에서 제외)">
+                                <CirclePause className="h-3.5 w-3.5 text-sky-400" />
+                              </button>
+                            )
+                          )}
+                          {canResetPassword(user) && (
+                            <button onClick={() => handleResetPassword(user)} className="p-1.5 rounded hover:bg-gray-100" title="비밀번호 초기화">
                               <KeyRound className="h-3.5 w-3.5 text-purple-400" />
                             </button>
                           )}
@@ -895,9 +954,11 @@ function UsersContent() {
                           </button>
                         </>
                       )}
-                      <button onClick={() => setDeleteTarget(user)} className="p-1.5 rounded hover:bg-gray-100" title="삭제">
-                        <Trash2 className="h-3.5 w-3.5 text-red-400" />
-                      </button>
+                      {canDeleteUser(user) && (
+                        <button onClick={() => setDeleteTarget(user)} className="p-1.5 rounded hover:bg-gray-100" title="삭제">
+                          <Trash2 className="h-3.5 w-3.5 text-red-400" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>

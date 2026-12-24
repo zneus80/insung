@@ -46,6 +46,14 @@
 > **조직 등급 지정·변경 권한 (2026-12-24 개발자 결정)**: 조직평가관리 화면에서 조직 등급을 지정·변경하는 것은 **HR 마스터만** 할 수 있다.
 > 최고관리자(CEO)는 조직평가관리를 **조회만** 한다(화면 `evaluation/org` 와 Firestore 규칙 `orgEvaluations`·`orgGradeHistories` 쓰기 모두 HR 마스터 전용).
 
+> **사용자 삭제·비밀번호 초기화 권한 (2026-12-24 개발자 결정)**: HR 관리자도 사용자 삭제와 비밀번호 초기화를 할 수 있다(종전에는 HR 마스터 전용).
+> 단 HR 권한 계정(HR 마스터·HR 관리자)·최고관리자·CEO 조회 계정은 **HR 마스터만** 처리한다(서버 `api/admin/reset-password`·`delete-user`, 판정 `lib/api-auth.ts` `isMasterOnlyAccount`).
+> 두 작업의 감사 로그는 서버가 남긴다. HR 권한 부여·해제는 종전대로 HR 마스터만 한다.
+
+> **휴직 처리 = 인사평가 제외 (2026-12-24 개발자 요청)**: 사용자 관리의 '휴직 처리'로 표시된 사람(`users.isOnLeave`)은 표시가 켜져 있는 동안 인사평가 대상에서 제외한다
+> (자기평가 제출·등급 추천·등급 배정·평가 단위 확정 인원·조직별 평가 인원). '복직 처리'하면 다시 대상이 된다. 계정·목표·주간업무·육성면담서는 그대로 둔다.
+> 제외 판정은 하반기 입사자(연말 기준 입사 6개월 미만)와 함께 `lib/eval-exclusion.ts` 한곳에서 한다.
+
 ### 임원 권한 케이스 정의
 
 **케이스 A — 임원 1명이 복수 조직 담당**
@@ -381,6 +389,10 @@ DRAFT → PENDING_APPROVAL → LEAD_APPROVED → APPROVED → IN_PROGRESS → CO
                                                                    → PENDING_ABANDON → ABANDONED
                          → REJECTED (팀원 재수정 가능)
 ```
+
+> **완료 확인이 끝난 목표 (2026-12-24)**: `COMPLETED` 는 '완료 요청 중'과 '완료 확인 끝'에 같이 쓰이므로 확인 기록으로 구분한다.
+> 임원(상위조직이 있으면 상위임원)의 완료 확인 기록(`completionExecApprovedBy`·`completionTopApprovedBy`)이 있으면 확인이 끝난 것이고,
+> 그 뒤에는 수행자의 회수, 팀장·본부장의 반려로 되돌릴 수 없다(화면 `goals/[id]` 와 Firestore 규칙 `gNotFinalDone`). 임원 단계 결재자는 종전대로 되돌릴 수 있다.
 
 ---
 

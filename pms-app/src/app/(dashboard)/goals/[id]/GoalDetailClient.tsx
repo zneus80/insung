@@ -1184,15 +1184,25 @@ export default function GoalDetailPage() {
 
   const canApprove = !goalLocked && (canLeadApprove || canHQApprove || canExecApprove || canTopApprove);
 
-  const canReject = !goalLocked && ((iAmTeamLead && ['PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status) && ownerIsMemberLike) ||
-    (iAmHQHead && (
+  // 완료 확인이 끝난 목표는 아래 단계에서 반려할 수 없다(2026-12-24).
+  //  '완료 요청 중'과 '완료 확인 끝'이 같은 COMPLETED 상태라 확인 기록으로 구분한다(규칙 gNotFinalDone 과 동일).
+  //  · 임원(또는 상위임원)이 확인한 뒤 → 팀장·본부장 반려 불가
+  //  · 상위임원이 확인한 뒤 → 부문 임원 반려 불가 (상위임원 단계는 재배치 후에만 생긴다)
+  //  임원 단계 조직(부문, 또는 부문 없는 본부)의 책임자는 화면에서 팀장·본부장으로 잡히더라도 그 조직의 최종 결재자이므로
+  //  종전대로 둔다(규칙 gLeadsExecStage 와 동일).
+  const completionExecDone = goal.status === 'COMPLETED' && (!!goal.completionExecApprovedBy || !!goal.completionTopApprovedBy);
+  const completionTopDone = goal.status === 'COMPLETED' && !!goal.completionTopApprovedBy;
+  const iLeadExecStageOrg = (divOrg ?? hqOrg)?.leaderId === userProfile.id;
+  const lowerStageLocked = completionExecDone && !iLeadExecStageOrg;
+  const canReject = !goalLocked && ((iAmTeamLead && !lowerStageLocked && ['PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status) && ownerIsMemberLike) ||
+    (iAmHQHead && !lowerStageLocked && (
       ['LEAD_APPROVED', 'COMPLETED'].includes(goal.status) ||
       // 팀장 신규 목표(PENDING_APPROVAL) 도 본부장이 반려 가능
       (goal.status === 'PENDING_APPROVAL' && ownerRole === 'TEAM_LEAD') ||
       // 팀장 부재 — 본부장이 포기 1차 대행이므로 반려도 가능
       (teamHasNoLead && ownerIsMemberLike && goal.status === 'PENDING_ABANDON')
     )) ||
-    (iAmExec && ['LEAD_APPROVED', 'PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status)) ||
+    (iAmExec && !completionTopDone && ['LEAD_APPROVED', 'PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status)) ||
     (iAmTopExec && ['LEAD_APPROVED', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status)));
 
   function getApproveLabel() {

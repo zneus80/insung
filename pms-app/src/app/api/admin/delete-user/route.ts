@@ -2,7 +2,7 @@ export const dynamic = 'force-dynamic';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { adminAuth } from '@/lib/firebase-admin';
-import { requireHr } from '@/lib/api-auth';
+import { requireHr, isMasterOnlyAccount } from '@/lib/api-auth';
 import { initializeApp, getApps, getApp, cert } from 'firebase-admin/app';
 import { getFirestore, Firestore, FieldValue } from 'firebase-admin/firestore';
 
@@ -86,7 +86,15 @@ async function resolveTransferTarget(db: Firestore, userId: string, userOrgId: s
  *  4) Firestore users 문서 삭제
  *  5) Firebase Auth 계정 삭제 (uid 또는 email 로 식별)
  *
- * 입력: { uid: string, email?: string, deletedBy: string }
+ * 입력: { uid: string, email?: string, forceDeleteGoals?: boolean }
+ *
+ * 권한(2026-12-24 — 종전에는 HR 마스터 전용): HR 관리자·HR 마스터.
+ *  · HR 관리자(마스터 아님)는 직원 정보가 있는 일반 계정만 삭제할 수 있다.
+ *    HR 권한 계정(HR 마스터·HR 관리자)·최고관리자·CEO 조회 계정, 그리고 본인 계정은 삭제할 수 없다(lib/api-auth isMasterOnlyAccount).
+ *  · 삭제자(deletedBy)는 요청 값이 아니라 인증된 호출자로 기록한다.
+ *  · 로그인 계정을 이메일로 찾아 지우는 보조 경로는 직원 정보에 적힌 이메일만 쓰고,
+ *    HR 관리자의 요청에서는 그 로그인 계정이 다른 직원의 것이면 지우지 않는다(남의 로그인 계정 삭제 차단).
+ *  · 감사 로그(USER_DELETE)는 서버가 남긴다 — 화면을 거치지 않은 호출도 기록된다.
  */
 async function fetchUserDocuments(db: Firestore, userId: string) {
   const results: Record<string, any[]> = {};
@@ -141,11 +149,15 @@ async function deleteUserDocuments(db: Firestore, userId: string, snapshot: Reco
 
 export async function POST(req: NextRequest) {
   try {
-    const gate = await requireHr(req, { master: true });
+    const gate = await requireHr(req);
     if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status });
 
-    const { uid, email, deletedBy, forceDeleteGoals } = await req.json();
-    if (!uid) return NextResponse.json({ error: 'uid 필요' }, { status: 400 });
+    const body = await req.json().catch(() => ({}));
+    const uid = typeof body?.uid === 'string' ? body.uid : '';
+    const forceDeleteGoals = body?.forceDeleteGoals === true;
+    if (!uid || uid.length > 128 || uid.includes('/')) return NextResponse.json({ error: 'uid 필요' }, { status: 400 });
+    // 삭제자는 인증된 호출자로 기록한다(요청 값은 쓰지 않는다)
+    const deletedBy = gate.uid;
 
     const db = adminDb();
     const auth = adminAuth.getAuth();
@@ -155,6 +167,18 @@ export async function POST(req: NextRequest) {
     const userData = userSnap.exists ? userSnap.data() : null;
     const userOrgId = userData?.organizationId ?? '';
     const userName = userData?.name ?? '';
+
+    // 0-0) HR 관리자(마스터 아님)의 삭제 범위 — 아무것도 바꾸기 전에 확인한다
+    if (!gate.isHrMaster) {
+      if (!userData) return NextResponse.json({ error: '직원 정보가 없는 계정은 HR 마스터만 삭제할 수 있습니다.' }, { status: 403 });
+      if (isMasterOnlyAccount(userData)) {
+        return NextResponse.json({ error: 'HR 권한 계정(HR 마스터·HR 관리자)과 최고관리자 계정은 HR 마스터만 삭제할 수 있습니다.' }, { status: 403 });
+      }
+      if (uid === gate.uid) return NextResponse.json({ error: '본인 계정은 삭제할 수 없습니다.' }, { status: 403 });
+    }
+    // 로그인 계정을 이메일로 찾을 때 쓸 값 — 직원 정보의 이메일. 직원 정보가 없는 계정(HR 마스터만 가능)은 요청 값을 쓴다.
+    const docEmail = typeof userData?.email === 'string' ? userData.email.trim() : '';
+    const email: string = docEmail || (gate.isHrMaster && typeof body?.email === 'string' ? body.email.trim() : '');
 
     // 0-1) 활성 목표 이관 (v0.76) — 팀장(→본부장→임원) 에게 이관 후 수행자 재지정 대기
     let transferTarget: { targetUserId: string; targetOrgId: string } | null = null;
@@ -190,7 +214,7 @@ export async function POST(req: NextRequest) {
           }));
           transferTasks.push(db.collection('goalHistories').add({
             goalId: g._id,
-            changedBy: deletedBy ?? null,
+            changedBy: deletedBy,
             changeType: 'OWNER_TRANSFERRED',
             previousStatus: g.status,
             newStatus: g.status,
@@ -242,7 +266,7 @@ export async function POST(req: NextRequest) {
         originalOrganizationId: userData?.organizationId ?? '',
         originalRole: userData?.role ?? '',
         deletedAt: new Date(),
-        deletedBy: deletedBy ?? null,
+        deletedBy,
         userData: userData ?? null,
         data: snapshot,           // {goals:[...], weeklyTasks:[...], ...}
         counts,                   // {goals: 5, weeklyTasks: 30, ...}
@@ -310,10 +334,39 @@ export async function POST(req: NextRequest) {
       if (email) {
         try {
           const u = await auth.getUserByEmail(email);
-          await auth.deleteUser(u.uid);
-          deletedAuthUid = u.uid;
+          // HR 관리자의 요청: 그 이메일의 로그인 계정이 다른 직원(직원 정보가 따로 있는 계정)의 것이면 지우지 않는다.
+          //  (초대 대기 문서의 이메일을 남의 것으로 바꿔 두고 삭제해 그 사람의 로그인 계정을 지우는 것 차단)
+          const ownedByOther = !gate.isHrMaster && (await db.collection('users').doc(u.uid).get()).exists;
+          if (!ownedByOther) {
+            await auth.deleteUser(u.uid);
+            deletedAuthUid = u.uid;
+          }
         } catch { /* Auth 계정 없으면 패스 */ }
       }
+    }
+
+    // 6) 감사 로그 — 서버가 남긴다(실패해도 삭제 결과는 그대로 돌려준다)
+    try {
+      const backupSummary = Object.entries(counts).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(', ');
+      let transferMsg = '';
+      if (transferredGoalIds.length > 0 && transferTarget) {
+        const targetSnap = await db.collection('users').doc(transferTarget.targetUserId).get();
+        transferMsg = ` · 활성 목표 ${transferredGoalIds.length}건 → ${targetSnap.data()?.name ?? '수행자'} 이관`;
+      } else if (!transferTarget) {
+        transferMsg = ' · 이관 대상자 없음 (모두 백업)';
+      }
+      await db.collection('auditLogs').add({
+        action: 'USER_DELETE',
+        actorId: gate.uid,
+        actorName: gate.name || gate.uid,
+        targetId: uid,
+        targetName: userName,
+        details: `${gate.isHrMaster ? 'HR 마스터' : 'HR 관리자'} 실행 · ${docEmail || email || '(이메일 없음)'} 삭제`
+          + `${backupSummary ? ` (백업: ${backupSummary})` : ''}${transferMsg}`,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    } catch (logErr) {
+      console.error('[delete-user] 감사 로그 실패:', logErr);
     }
 
     return NextResponse.json({

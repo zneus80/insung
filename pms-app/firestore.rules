@@ -108,9 +108,10 @@ service cloud.firestore {
         (request.resource.data.get('mustChangePassword', false) == resource.data.get('mustChangePassword', false)
           || request.resource.data.get('mustChangePassword', false) == false)
       );
-      //  · 삭제는 HR마스터·CEO 만. 화면의 사용자 삭제는 서버(/api/admin/delete-user, HR마스터 전용 — 백업·목표 이관 포함)로만
+      //  · 직접 삭제는 HR마스터·CEO 만. 화면의 사용자 삭제는 서버(/api/admin/delete-user — 백업·목표 이관·감사 로그 포함)로만
       //    이뤄지므로 직접 삭제를 열어 둘 이유가 없다. 열어 두면 HR관리자가 실사용자 문서를 백업 없이 지우거나,
       //    지운 뒤 같은 이메일로 다시 등록해 그 계정을 가로채는 발판이 된다.
+      //    (2026-12-24: 서버 삭제는 HR관리자도 가능 — 단 HR 권한 계정·최고관리자·CEO 조회 계정은 HR마스터만. 이 규칙은 그대로다.)
       allow delete: if isTopAdmin();
     }
 
@@ -325,6 +326,12 @@ service cloud.firestore {
           && n.get('collaboratorIds', []) == s.get('collaboratorIds', []);
       }
 
+      // 완료 확인이 끝난 목표인가 — 임원(completionExecApprovedBy) 또는 상위임원(completionTopApprovedBy) 확인 기록이 있으면 끝난 것.
+      //  끝난 완료는 수행자의 회수, 팀장·본부장의 반려로 되돌릴 수 없다(임원 단계 결재자만 가능).
+      function gNotFinalDone(o) {
+        return o.get('completionExecApprovedBy', null) == null && o.get('completionTopApprovedBy', null) == null;
+      }
+
       // ── 수정: 소유자 규칙 ──
       function gOwnerStatus(me, role, o, n, os, ns) {
         return ns == os
@@ -356,8 +363,8 @@ service cloud.firestore {
               ))
           // 승인 요청 회수 — 수정 요청 중인 건은 제외(원래 승인됐던 목표가 임시저장으로 내려가 삭제·재작성되는 것 차단)
           || (os == 'PENDING_APPROVAL' && ns == 'DRAFT' && o.get('modifyRequestedBy', null) == null)
-          // 완료·포기 요청 회수
-          || (os in ['COMPLETED', 'PENDING_ABANDON'] && ns in ['APPROVED', 'IN_PROGRESS'])
+          // 완료·포기 요청 회수 — 임원(또는 상위임원)이 완료를 확인한 뒤에는 되돌릴 수 없다(2026-12-24)
+          || (os in ['COMPLETED', 'PENDING_ABANDON'] && ns in ['APPROVED', 'IN_PROGRESS'] && (os != 'COMPLETED' || gNotFinalDone(o)))
           // 수정 요청 회수 — 요청 전 내용으로 되돌릴 때만
           || (os in ['PENDING_APPROVAL', 'LEAD_APPROVED'] && ns in ['APPROVED', 'IN_PROGRESS'] && gModifyRestoreOk(o, n))
           // 휴지통 복구 — 포기 확정(approvedBy 있음)은 복구 불가, 조직변경 자동 이관분은 가능
@@ -501,8 +508,9 @@ service cloud.firestore {
           || (os == 'PENDING_APPROVAL'
               && (ns == 'LEAD_APPROVED' || (ns == 'REJECTED' && o.get('modifyRequestedBy', null) == null)))
           || (os == 'LEAD_APPROVED' && ns == 'REJECTED' && o.get('modifyRequestedBy', null) == null)
-          // 완료·포기 요청 반려
-          || (os == 'COMPLETED' && ns == 'IN_PROGRESS')
+          // 완료·포기 요청 반려 — 임원(또는 상위임원)이 완료를 확인한 뒤에는 팀장·본부장이 반려할 수 없다(2026-12-24).
+          //  '완료 요청 중'과 '완료 확인 끝'이 같은 COMPLETED 상태라, 확인 기록으로 구분한다.
+          || (os == 'COMPLETED' && ns == 'IN_PROGRESS' && gNotFinalDone(o))
           || (os == 'PENDING_ABANDON' && ns in ['APPROVED', 'IN_PROGRESS'])
           // 산하 팀 주간보고에서 진행률을 넣을 때(겸직 팀장·본부장)
           || (os == 'APPROVED' && ns == 'IN_PROGRESS');

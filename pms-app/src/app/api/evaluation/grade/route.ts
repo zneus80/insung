@@ -14,6 +14,7 @@ export const dynamic = 'force-dynamic';
  *   opinion         { userId, grade, comment, kind? }  1차(팀장)·2차(본부장) 의견 제출·수정
  *   withdrawOpinion { userId, kind? }                  의견 회수
  *   assign          { userId, grade, comment }         등급 배정(평가 단위 확정자, 확정 전까지 수정 가능)
+ *   unassign        { userId }                         등급 배정 해제(확정 전까지 — 가득 찬 등급의 자리를 비워 맞바꿀 수 있게 한다)
  *   unitConfirm     { unitId, role? }                  평가완료(단독) / 본부 확정(1차) / 최종 확정(2차)
  *   revise          { unitId, comment }                최종 확정자의 수정요청(본부 확정 해제)
  *   selfSubmit      {}                                 본인 자기평가 제출에 따른 상태 표시
@@ -32,13 +33,13 @@ import {
   type EvalPerson, type OpinionKind,
 } from '@/lib/eval-write-authz';
 import { computeEvalReadScopeOrgIds } from '@/lib/eval-authz';
-import { isUnder6mAtYearEnd } from '@/lib/tenure';
+import { evalExclusionReason, evalExclusionText } from '@/lib/eval-exclusion';
 import type { Organization } from '@/types';
 
 const COL = 'individualEvaluations';
 const GRADES = ['A', 'B', 'C', 'D', 'E'] as const;
 type Grade = typeof GRADES[number];
-const OPS = new Set(['opinion', 'withdrawOpinion', 'assign', 'unitConfirm', 'revise', 'selfSubmit']);
+const OPS = new Set(['opinion', 'withdrawOpinion', 'assign', 'unassign', 'unitConfirm', 'revise', 'selfSubmit']);
 const MAX_COMMENT = 10000;
 
 function getAdminApp() {
@@ -113,8 +114,14 @@ export async function POST(req: NextRequest) {
       organizationId: typeof x.organizationId === 'string' && x.organizationId ? x.organizationId : null,
       isActive: !!x.isActive,
       hireDate: typeof x.hireDate === 'string' ? x.hireDate : null,
+      isOnLeave: x.isOnLeave === true,
       name: typeof x.name === 'string' ? x.name : '',
     });
+    /** 평가 제외 대상(휴직자·하반기 입사자)이면 거절 문구, 아니면 null — 화면과 같은 기준(lib/eval-exclusion.ts) */
+    const excludedMessage = (p: EvalPerson): string | null => {
+      const reason = evalExclusionReason(p, year);
+      return reason ? `평가 제외 대상입니다. (${evalExclusionText(reason, year)})` : null;
+    };
     // 표시범위 잠금이 켜져 있으면 화면 명단에서 빠지는 인원은 평가 대상에서도 제외(화면과 동일)
     const hideTagged = settings.viewScopeLocked === true;
     const people = userSnap.docs
@@ -273,6 +280,8 @@ export async function POST(req: NextRequest) {
         const comment = parseComment(body.comment);
         if (!grade) return fail(400, '등급 의견을 선택해 주세요.');
         if (comment === null) return fail(400, '의견이 너무 깁니다.');
+        const excluded = excludedMessage(target);
+        if (excluded) return fail(409, excluded);
         if (!(await isReady(targetId))) {
           return fail(409, '평가 대상자가 자기평가와 육성면담서를 모두 제출해야 의견을 제출할 수 있습니다.');
         }
@@ -343,9 +352,8 @@ export async function POST(req: NextRequest) {
       const comment = parseComment(body.comment);
       if (!grade) return fail(400, '등급을 선택해 주세요.');
       if (comment === null) return fail(400, '의견이 너무 깁니다.');
-      if (isUnder6mAtYearEnd(target.hireDate, year)) {
-        return fail(409, '평가 제외 대상입니다. (평가연도 말 기준 입사 6개월 미만)');
-      }
+      const excluded = excludedMessage(target);
+      if (excluded) return fail(409, excluded);
       if (!(await isReady(targetId))) {
         return fail(409, '평가 대상자가 자기평가와 육성면담서를 모두 제출해야 등급을 배정할 수 있습니다.');
       }
@@ -366,8 +374,9 @@ export async function POST(req: NextRequest) {
         if ((e?.execGrade ?? null) !== grade) {
           const limit = Number(quota[`quota${grade}`] ?? 0);
           let used = 0;
-          for (const { person } of ctx.membersOfUnit(unitId, year)) {
-            if (person.id === targetId) continue;
+          for (const { person, exempt } of ctx.membersOfUnit(unitId, year)) {
+            // 평가 제외 대상(배정 뒤 휴직 처리된 사람 등)에게 남아 있는 등급은 자리를 차지하지 않는다 — 확정 집계와 같은 기준
+            if (exempt || person.id === targetId) continue;
             const other = all.get(person.id)?.data ?? null;
             if (other && visible(other) && other.execGrade === grade) used++;
           }
@@ -382,12 +391,40 @@ export async function POST(req: NextRequest) {
       return done(result);
     }
 
+    // ───────────────────────── 등급 배정 해제 (평가등급확정 화면) ─────────────────────────
+    //  배분 인원이 모두 찬 뒤에는 한 사람의 배정을 풀어 자리를 비워야 두 사람의 등급을 맞바꿀 수 있다(2026-12-24).
+    //  등급만 지우고 의견(execComment)은 남긴다 — 다시 배정할 때 그대로 쓸 수 있게.
+    if (op === 'unassign') {
+      const targetId = typeof body.userId === 'string' ? body.userId : '';
+      const target = personById.get(targetId);
+      const unitId = target ? ctx.unitOf(target) : null;
+      const role = unitId ? ctx.confirmRoleOfUnit(unitId) : null;
+      // 해제 권한은 배정 권한과 같다 — 평가 단위의 확정자(단독·본부 확정자)만
+      if (!target || !unitId || !ctx.canConfirm || (role !== 'SOLE' && role !== 'UNIT')) {
+        return fail(403, '이 대상자의 등급 배정을 해제할 권한이 없습니다.');
+      }
+      if (targetId === uid) return fail(403, '본인의 등급은 직접 변경할 수 없습니다.');
+      const result = await db.runTransaction(async tx => {
+        const slot = await findIe(tx, targetId);
+        const e = slot.data;
+        if (!e || !e.execGrade) return refuse(409, '배정된 등급이 없습니다. 화면을 새로고침해 주세요.');
+        if (!visible(e)) return refuse(409, ORG_MISMATCH);
+        if (isUnitConfirmed(e) || isFinalStatus(e.status)) {
+          return refuse(409, '이미 확정되어 수정할 수 없습니다. (수정요청 또는 HR 쿼터 재조정 필요)');
+        }
+        writeIe(tx, slot, target, { execGrade: FieldValue.delete() });
+        audit(tx, target.id, target.name ?? '', `execGrade: ${e.execGrade} → ∅ (배정 해제)`);
+        return {};
+      });
+      return done(result);
+    }
+
     // ───────────────────────── 평가 단위 확정·수정요청 (평가등급확정 화면) ─────────────────────────
     const unitId = typeof body.unitId === 'string' ? body.unitId : '';
     const role = unitId ? ctx.confirmRoleOfUnit(unitId) : null;
     if (!unitId || !ctx.canConfirm || !role) return fail(403, '이 평가 단위를 확정할 권한이 없습니다.');
     const unitName = orgById.get(unitId)?.name ?? '';
-    /** 평가 단위의 평가 대상(하반기 입사자 제외)과 그 문서 — 내 조회 범위 밖 문서는 없는 것으로 본다(화면과 동일) */
+    /** 평가 단위의 평가 대상(휴직자·하반기 입사자 제외)과 그 문서 — 내 조회 범위 밖 문서는 없는 것으로 본다(화면과 동일) */
     const targetsOf = (all: Map<string, IeSlot>) => ctx.membersOfUnit(unitId, year)
       .filter(m => !m.exempt)
       .map(m => {

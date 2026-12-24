@@ -15,7 +15,7 @@ import { format } from 'date-fns';
 import { ko } from 'date-fns/locale';
 import { CalendarDays, Eye, Building2 } from 'lucide-react';
 import { seedIndividualEvaluations, getOrgEvalPublish, setOrgEvalPublish, getAllUsers, getAllIndividualEvaluations } from '@/lib/firestore';
-import { isUnder6mAtYearEnd } from '@/lib/tenure';
+import { isEvalExcluded } from '@/lib/eval-exclusion';
 
 interface EvalPeriod {
   year: number;
@@ -129,7 +129,7 @@ function EvaluationPeriodContent() {
     try {
       const [users, evals] = await Promise.all([getAllUsers(), getAllIndividualEvaluations(CURRENT_YEAR)]);
       const finalIds = new Set(evals.filter(e => e.status === 'EXEC_CONFIRMED' || e.status === 'PUBLISHED').map(e => e.userId));
-      const targets = users.filter(u => u.isActive && (u.role === 'MEMBER' || u.role === 'TEAM_LEAD') && !isUnder6mAtYearEnd(u.hireDate, CURRENT_YEAR));
+      const targets = users.filter(u => u.isActive && (u.role === 'MEMBER' || u.role === 'TEAM_LEAD') && !isEvalExcluded(u, CURRENT_YEAR));
       const pending = targets.filter(u => !finalIds.has(u.id));
       if (pending.length === 0) {
         notice = `평가 대상자 ${targets.length}명 전원이 최종 확정되었습니다.`;

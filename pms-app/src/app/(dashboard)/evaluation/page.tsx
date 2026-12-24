@@ -15,6 +15,7 @@ import {
   upsertSelfEvaluation,
   getIndividualEvaluation,
   assignEvalGrade,
+  unassignEvalGrade,
   confirmEvalUnit,
   requestEvalRevise,
   evalWriteMessage,
@@ -32,7 +33,7 @@ import { approverTitle } from '@/lib/approval-filters';
 import { compareUserByRoleHire } from '@/lib/user-sort';
 import { isEvalUnitOrg, nearestEvalUnitId } from '@/lib/org-eval';
 import { getPmIds, getPerformerIds } from '@/lib/innovation';
-import { isUnder6mAtYearEnd } from '@/lib/tenure';
+import { evalExclusionReason, evalExclusionText, isEvalExcluded } from '@/lib/eval-exclusion';
 import Header from '@/components/layout/Header';
 import { useEvalPeriod, EvalPeriodNotice } from '@/components/evaluation/EvalPeriodGate';
 import YearLockBanner from '@/components/layout/YearLockBanner';
@@ -325,19 +326,20 @@ function ExecutiveEvalView() {
 
   // 해당 부문에서 특정 등급으로 '배정된'(execGrade 저장됨) 멤버 목록.
   // 임시 배정(평가완료 전)과 최종 확정(EXEC_CONFIRMED) 모두 포함 — 쿼터 재조정으로 무효화되면 execGrade 가 삭제되어 자동 제외된다.
+  // 평가 제외 대상(배정 뒤 휴직 처리된 사람 등)에게 남아 있는 등급은 자리를 차지하지 않는다(서버 집계와 동일).
   function assignedMembers(rootId: string, grade: EvaluationGrade): User[] {
-    return members.filter(m => unitByOrg[m.organizationId] === rootId && indivEvals[m.id]?.execGrade === grade);
+    return members.filter(m => unitByOrg[m.organizationId] === rootId && indivEvals[m.id]?.execGrade === grade && !isEvalExempt(m));
   }
 
   function getUsed(rootId: string, grade: EvaluationGrade): number {
     return assignedMembers(rootId, grade).length;
   }
 
-  // 평가 제외 대상 — 평가연도 말 기준 입사 6개월 미만(하반기 입사자). 자기평가를 작성할 수 없고 조직평가 인원(쿼터)에서도
-  //  빠지므로, 등급 배정·확정 집계에서 제외한다. (명단에는 남겨 육성면담서 확인은 가능)
-  //  기존에는 이들이 '미배정'으로 남아 평가단위 전체 확정이 막혔음.
+  // 평가 제외 대상 — 휴직 처리된 사람, 평가연도 말 기준 입사 6개월 미만(하반기 입사자). 판정은 lib/eval-exclusion.ts.
+  //  자기평가를 제출할 수 없고 조직평가 인원(쿼터)에서도 빠지므로, 등급 배정·확정 집계에서 제외한다.
+  //  (명단에는 남겨 육성면담서 확인은 가능) 기존에는 이들이 '미배정'으로 남아 평가단위 전체 확정이 막혔음.
   function isEvalExempt(m: User): boolean {
-    return isUnder6mAtYearEnd(m.hireDate, year);
+    return isEvalExcluded(m, year);
   }
   /** 평가단위(rootId)의 평가 대상 인원 — 제외 대상 뺀 명단 */
   function evalTargetsOf(rootId: string): User[] {
@@ -386,7 +388,7 @@ function ExecutiveEvalView() {
   function canAssignMember(m: User): boolean {
     const role = roleOfMember(m);
     if (role !== 'SOLE' && role !== 'UNIT') return false;
-    if (isEvalExempt(m)) return false; // 하반기 입사자 — 평가 제외
+    if (isEvalExempt(m)) return false; // 휴직자·하반기 입사자 — 평가 제외
     if (!isMemberReadyForEval(m.id)) return false; // 자기평가·육성면담서 미제출이면 배정 불가
     const s = indivEvals[m.id]?.status;
     // 본부 확정·최종 확정(EXEC_CONFIRMED/PUBLISHED) 이후엔 수정 불가
@@ -415,6 +417,28 @@ function ExecutiveEvalView() {
     } catch (err) {
       console.error('[등급배정] 실패:', err);
       toast.error(evalWriteMessage(err, '등급 배정에 실패했습니다.'));
+      load().catch(() => {});
+    } finally { setSaving(null); }
+  }
+
+  // 등급 배정 해제 — 선택된(저장된) 등급을 한 번 더 눌렀을 때. 그 등급의 자리를 비워, 배분 인원이 모두 찬 뒤에도
+  //  두 사람의 등급을 맞바꿀 수 있게 한다(2026-12-24). 등급만 지우고 의견은 남는다.
+  async function handleUnassign(memberId: string) {
+    if (!userProfile) return;
+    if (locked) { toast.error(`${year}년은 확정된 연도입니다. 등급 배정/변경이 불가합니다.`); return; }
+    const member0 = members.find(m => m.id === memberId);
+    const saved = indivEvals[memberId]?.execGrade;
+    if (!member0 || !saved) return;
+    if (!canAssignMember(member0)) { toast.error('이미 확정되어 수정할 수 없습니다. (수정요청 또는 HR 쿼터 재조정 필요)'); return; }
+    if (!confirm(`${member0.name ?? ''}님의 ${saved}등급 배정을 해제할까요?\n${saved}등급 자리가 하나 비고, 작성한 의견은 그대로 남습니다.`)) return;
+    setSaving(memberId);
+    try {
+      await unassignEvalGrade(memberId, year);
+      toast.success(`${member0.name ?? ''} 등급 배정을 해제했습니다.`);
+      await load();
+    } catch (err) {
+      console.error('[배정해제] 실패:', err);
+      toast.error(evalWriteMessage(err, '등급 배정 해제에 실패했습니다.'));
       load().catch(() => {});
     } finally { setSaving(null); }
   }
@@ -750,7 +774,12 @@ function ExecutiveEvalView() {
                             {(ie?.leadGrade || ie?.hqGrade)
                               ? (!isConfirmed && <span className="text-[11px] text-amber-600">· 검토중</span>)
                               : <span className="text-[11px] text-gray-400">이전 의견 없음</span>}
-                            {!submitted && <span className="text-[11px] text-gray-300">· 미제출</span>}
+                            {(() => {
+                              // 평가 제외 대상(휴직자·하반기 입사자) — 미제출 대신 제외 표시
+                              const ex = evalExclusionReason(member, year);
+                              if (ex) return <span className="text-[11px] rounded-full px-2 py-0.5 bg-gray-100 text-gray-500 font-medium">{ex === 'LEAVE' ? '휴직 · 평가 제외' : '평가 제외'}</span>;
+                              return !submitted && <span className="text-[11px] text-gray-300">· 미제출</span>;
+                            })()}
                           </div>
                         </button>
                       );
@@ -813,7 +842,7 @@ function ExecutiveEvalView() {
                           </p>
                           {isEvalExempt(member) && (
                             <div className="rounded-lg bg-gray-50 border border-gray-200 px-3 py-2 text-xs text-gray-600">
-                              <b>평가 제외 대상</b>입니다. ({year}년 말 기준 입사 6개월 미만 — 등급 배정·확정 인원에 포함되지 않습니다.)
+                              <b>평가 제외 대상</b>입니다. ({evalExclusionText(evalExclusionReason(member, year) ?? 'TENURE', year)} — 등급 배정·확정 인원에 포함되지 않습니다.)
                             </div>
                           )}
                           {!isEvalExempt(member) && !isConfirmed && !isUnitConfirmed && !isMemberReadyForEval(member.id) && (
@@ -823,17 +852,32 @@ function ExecutiveEvalView() {
                             </div>
                           )}
                           <div>
-                            <p className="text-xs text-gray-500 mb-2">등급 선택</p>
+                            <p className="text-xs text-gray-500 mb-2">
+                              등급 선택
+                              {canAssign && !locked && <span className="ml-1.5 text-[11px] font-normal text-gray-400">— 선택한 등급을 한 번 더 누르면 해제됩니다</span>}
+                            </p>
                             <div className="flex gap-2">
                               {GRADES.map(g => {
                                 const remaining = getRemaining(memberUnit, g);
                                 const isSelected = input.grade === g;
-                                const isFull = !isSelected && remaining <= 0 && memberQuota !== null;
+                                // 본인에게 저장된 등급은 '가득 참'으로 막지 않는다(다른 등급을 눌렀다가 되돌릴 수 있게)
+                                const isOwnSaved = ie?.execGrade === g;
+                                const isFull = !isSelected && !isOwnSaved && remaining <= 0 && memberQuota !== null;
                                 return (
                                   <div key={g} className="text-center">
                                     <button
                                       disabled={!canAssign || saving === member.id || isFull || locked || !memberQuota}
-                                      onClick={() => setConfirm(p => ({ ...p, [member.id]: { ...p[member.id], grade: g } }))}
+                                      title={isSelected && canAssign ? '한 번 더 누르면 해제' : undefined}
+                                      onClick={() => {
+                                        if (isSelected) {
+                                          // 선택된 등급을 다시 누르면 해제 — 저장된 배정이면 서버에서 풀어 자리를 비우고,
+                                          //  아직 저장하지 않은 선택이면 저장된 등급(없으면 미선택)으로 되돌린다.
+                                          if (isOwnSaved) { handleUnassign(member.id); return; }
+                                          setConfirm(p => ({ ...p, [member.id]: { ...p[member.id], grade: ie?.execGrade ?? '' } }));
+                                          return;
+                                        }
+                                        setConfirm(p => ({ ...p, [member.id]: { ...p[member.id], grade: g } }));
+                                      }}
                                       className={`w-10 h-10 rounded-lg text-sm font-bold border-2 transition-all ${
                                         isSelected ? `${GRADE_COLOR[g]} border-current`
                                           : isFull ? 'bg-gray-50 border-gray-100 text-gray-300 cursor-not-allowed'
