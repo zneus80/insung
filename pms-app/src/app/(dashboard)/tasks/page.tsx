@@ -1,6 +1,6 @@
 'use client';
 
-import { toCarriedItem } from '@/lib/weekly-carry';
+import { toCarriedItem, carryableWillDo } from '@/lib/weekly-carry';
 import { listMajorGeneral, MAX_MAJOR_GENERAL } from '@/lib/major-general';
 import { applyWeeklyOps, EMPTY_WEEKLY_BODY, type WeeklyOp, type WeeklyBody, type WeeklySection } from '@/lib/weekly-ops';
 import { useEffect, useState, useRef, useCallback, Fragment } from 'react';
@@ -721,6 +721,8 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   // 연도 활성 전 — 주간보고 주차(ISO 연도)가 활성 연도보다 앞서면(예: 2027년 1월, 평가 마무리·연도 전환 전)
   // 핵심업무(목표)는 표시·연동하지 않고 일반업무만 입력. 지난 연도 목표가 평가 중에 바뀌지 않도록.
   const preActive = year > activeYear;
+  // 그 해의 마지막 주차 — 핵심업무(목표) 계획은 다음 해로 넘기지 않으므로 작성자에게 안내한다.
+  const yearEndWeek = nextWeek(year, week).year !== year;
   const { start, end } = getWeekRange(year, week);
   // 작성 마감 = 익주 월요일 23:59:59 → 다음 주 화요일 0시(= start+8일)부터 본문 잠금.
   const lockAt = new Date(start); lockAt.setDate(start.getDate() + 8); lockAt.setHours(0, 0, 0, 0);
@@ -817,12 +819,13 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
         setLoading(false);
         // 문서 없음 — 편집 가능 시 1회 자동 이월(지난 주 계획 → 이번 주 실적)
         // 활성 연도 로딩 전에는 이월하지 않음(활성 전 연도 판정이 확정된 뒤 목표 연결 해제 여부 결정)
+        // 연도 경계(지난 주가 지난해): 핵심목표에 연결된 계획은 넘기지 않는다 — 핵심목표는 연도 단위로 마무리.
         if (editable && !yearLoading && !carriedRef.current) {
           carriedRef.current = true;
           try {
             const prev = prevWeek(year, week);
             const prevWt = await getTeamWeeklyTask(orgId, prev.year, prev.week);
-            const carried: SimpleTaskItem[] = (prevWt?.willDoItems ?? [])
+            const carried: SimpleTaskItem[] = carryableWillDo(prevWt?.willDoItems ?? [], prev.year, year)
               .map(i => toCarriedItem(i, x => (preActive ? asGeneral(x) : x))); // 활성 전 연도로 이월 시 목표 연결 해제
             if (carried.length > 0) {
               // 문서가 '아직 없을 때만' 생성 — 다른 사람이 먼저 만들었으면 덮어쓰지 않는다.
@@ -888,9 +891,10 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
         }
         // 차주 hasDone 이월 동기화 — 다음 주에서 손댄 이월 항목(실적 입력·별표)은 보존하고,
         // 손대지 않은 항목만 이번 주 계획 변경을 따라간다. (차주 문서도 읽기·쓰기를 한 묶음으로)
+        // 다음 주가 다음 해(연도 경계)면 핵심목표에 연결된 계획은 넘기지 않는다 — 일반업무 계획만 동기화.
         try {
           const nxt = nextWeek(year, week);
-          await syncNextWeekCarried(orgId, nxt.year, nxt.week, body.willDoItems,
+          await syncNextWeekCarried(orgId, nxt.year, nxt.week, carryableWillDo(body.willDoItems, year, nxt.year),
             x => (nxt.year > activeYear ? asGeneral(x) : x)); // 다음 주가 활성 전 연도면 목표 연결 해제
         } catch (e) { console.error('[차주 동기화] 실패:', e); }
         // (알림 정책 v2) 주간보고 저장 시 임원 알림 제거 — 임원은 '위클리 리포트 생성' 알림으로 일원화.
@@ -1413,6 +1417,16 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
           <span>
             <b>{year}년은 아직 활성화 전입니다.</b> 지난 연도 평가 마무리 후 연도가 전환되면 {year}년 핵심업무(목표)가 표시됩니다.
             지금은 <b>일반업무만</b> 입력할 수 있습니다.
+          </span>
+        </div>
+      )}
+
+      {yearEndWeek && editable && !isBodyLocked && !preActive && activeGoals.length > 0 && (
+        <div className="flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-700">
+          <Info className="h-4 w-4 shrink-0 mt-0.5 text-blue-500" />
+          <span>
+            <b>{year}년의 마지막 주입니다.</b> 핵심업무(목표)의 다음 주 계획은 {year + 1}년으로 넘어가지 않습니다.
+            일반업무 계획은 평소처럼 다음 주 실적으로 넘어갑니다.
           </span>
         </div>
       )}

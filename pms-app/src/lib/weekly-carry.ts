@@ -14,6 +14,16 @@ import type { SimpleTaskItem } from '@/types';
  *  · 항목 id 와 별표(important)는 항상 유지한다(자기평가 '주요 일반업무' 연동이 id·별표 기준).
  */
 
+/**
+ * 연도 경계 규칙 — 핵심목표는 연도 단위로 마무리한다(2026-12-28 개발자 결정).
+ * 보내는 주차와 받는 주차의 연도(ISO 주 연도)가 다르면, 핵심목표에 연결된 계획(goalId 있음)은 넘기지 않는다.
+ *  · 일반업무 계획은 종전대로 넘긴다. 같은 연도 안에서는 전부 넘긴다.
+ *  · 연도 전환 전·후와 무관하게 같은 규칙이다(다음 해 주차에는 지난해 목표 칸이 없어, 넘겨도 화면에 보이지 않았다).
+ */
+export function carryableWillDo(willDo: SimpleTaskItem[], fromYear: number, toYear: number): SimpleTaskItem[] {
+  return fromYear === toYear ? willDo : willDo.filter(i => !i.goalId);
+}
+
 const sameText = (a: { title?: string; content?: string }, b: { title?: string; content?: string }) =>
   (a.title ?? '') === (b.title ?? '') && (a.content ?? '') === (b.content ?? '');
 
