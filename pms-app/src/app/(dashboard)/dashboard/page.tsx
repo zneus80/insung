@@ -24,7 +24,7 @@ import {
 } from '@/lib/firestore';
 import Header from '@/components/layout/Header';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Target, TrendingUp, CheckCircle, Clock, Users, ArrowRight, Building2, LayoutList, Bell, ChevronRight, Trash2, FileText, Trophy } from 'lucide-react';
+import { Target, TrendingUp, CheckCircle, Clock, Users, ArrowRight, Building2, LayoutList, Bell, ChevronRight, Trash2, FileText, Trophy, ClipboardCheck } from 'lucide-react';
 import GoalCard from '@/components/goals/GoalCard';
 import MileageCard from '@/components/mileage/MileageCard';
 import MileageTop10Modal from '@/components/mileage/MileageTop10Modal';
@@ -35,6 +35,7 @@ import OrgStatusModal from '@/components/dashboard/OrgStatusModal';
 import WeeklyReportModal from '@/components/dashboard/WeeklyReportModal';
 import { cn } from '@/lib/utils';
 import { filterMyActionableGoals } from '@/lib/approval-filters';
+import { getSimplePlanSummary } from '@/lib/simple-eval-client';
 import type { Goal, OneOnOne, Mileage, User, AnnualGoal, Organization, Announcement } from '@/types';
 
 export default function DashboardPage() {
@@ -48,9 +49,32 @@ export default function DashboardPage() {
   return <MemberDashboard />;
 }
 
+// 간편평가 대상자의 계획서 상태 표시
+const SIMPLE_PLAN_STATUS_TEXT: Record<string, { value: string; sub: string }> = {
+  NONE: { value: '작성 전', sub: '계획서를 작성해 주세요' },
+  DRAFT: { value: '작성 중', sub: '승인 요청 전입니다' },
+  PENDING: { value: '승인 요청 중', sub: '승인을 기다리고 있습니다' },
+  APPROVED: { value: '확정', sub: '승인이 끝났습니다' },
+  REJECTED: { value: '반려', sub: '고친 뒤 다시 요청해 주세요' },
+};
+
 function MemberDashboard() {
-  const { userProfile } = useAuth();
+  const { userProfile, simpleEval } = useAuth();
   const { activeYear: year } = useActiveYear();
+
+  // 간편평가(lib/simple-eval.ts) — 대상자는 핵심목표를 쓰지 않으므로 목표 요약 대신 업무목표계획서 상태를 보여 준다
+  const isSimpleTarget = simpleEval.isTarget;
+  const leadsSimpleScope = simpleEval.leadsScope;
+  const [simplePlan, setSimplePlan] = useState<{ myStatus: string | null; pendingMine: number } | null>(null);
+  useEffect(() => {
+    if (!isSimpleTarget) return;
+    let alive = true;
+    getSimplePlanSummary(year)
+      .then(s => { if (alive) setSimplePlan({ myStatus: s.myStatus, pendingMine: s.pendingMine }); })
+      .catch(() => { /* 카드만 비워 둔다 */ });
+    return () => { alive = false; };
+  }, [isSimpleTarget, year]);
+  const simplePlanText = SIMPLE_PLAN_STATUS_TEXT[simplePlan?.myStatus ?? ''] ?? { value: '-', sub: '업무목표계획서' };
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [teamGoals, setTeamGoals] = useState<Goal[]>([]); // 본인 제외 팀 인원 목표
@@ -277,7 +301,34 @@ function MemberDashboard() {
         <MileageCard points={myMileage?.points ?? 0} />
 
         {/* 요약 카드 — 팀 목표 / 완료된 팀 목표 / 승인대기(팀장) / 조직현황 (한 줄, 폭 꽉 채움) */}
-        <div className={`grid grid-cols-2 gap-4 ${userProfile?.role === 'TEAM_LEAD' ? 'lg:grid-cols-4' : 'lg:grid-cols-3'}`}>
+        <div className={`grid grid-cols-2 gap-4 ${
+          isSimpleTarget
+            ? (leadsSimpleScope ? 'lg:grid-cols-3' : 'lg:grid-cols-2')
+            : (userProfile?.role === 'TEAM_LEAD' ? 'lg:grid-cols-4' : 'lg:grid-cols-3')
+        }`}>
+          {isSimpleTarget ? (
+            <>
+              <SummaryCard
+                title={`${year}년 업무목표계획서`}
+                value={simplePlanText.value}
+                sub={simplePlanText.sub}
+                icon={<ClipboardCheck className="h-5 w-5 text-indigo-600" />}
+                color="bg-indigo-50"
+                href="/simple-plan"
+              />
+              {leadsSimpleScope && (
+                <SummaryCard
+                  title="계획서 승인 대기"
+                  value={String(simplePlan?.pendingMine ?? 0)}
+                  sub="처리 필요"
+                  icon={<Clock className="h-5 w-5 text-orange-500" />}
+                  color="bg-orange-50"
+                  href="/simple-plan?tab=list"
+                />
+              )}
+            </>
+          ) : (
+          <>
           <SummaryCard
             title="팀 전체목표"
             value={String(teamTotal)}
@@ -309,6 +360,8 @@ function MemberDashboard() {
                 </CardContent>
               </Card>
             </Link>
+          )}
+          </>
           )}
           <button
             onClick={() => setOrgStatusOpen(true)}

@@ -22,6 +22,7 @@ import {
   CalendarClock,
   HardDrive,
   ClipboardList,
+  ClipboardCheck,
   Lightbulb,
   ShieldCheck,
   ShieldAlert,
@@ -43,6 +44,7 @@ import {
 } from '@/lib/firestore';
 import type { UserRole } from '@/types';
 import { filterMyActionableGoals, type EffectiveEvalRole } from '@/lib/approval-filters';
+import { getSimplePlanSummary } from '@/lib/simple-eval-client';
 
 // 사이드바 배지용 ISO 주차 (tasks 페이지와 동일 규칙)
 function sidebarISOWeek(date: Date) {
@@ -66,6 +68,10 @@ interface NavItem {
   showIfLeadsEvalUnit?: boolean;
   /** 평가 단위 리더면 숨김 — 본부 임원은 '인사평가(2차 의견)' 대신 평가등급확정에서 확정하므로 중복 제거 */
   hideIfLeadsEvalUnit?: boolean;
+  /** 간편평가 대상자에게는 숨김 — 핵심목표·주간업무보고·평가결과 확인을 쓰지 않는다 (lib/simple-eval.ts) */
+  hideForSimpleEvalTarget?: boolean;
+  /** 간편평가 메뉴 — 대상자, 간편평가 범위 조직의 책임자, (지정 조직이 있을 때) HR 마스터·최고관리자에게만 */
+  simpleEvalMenu?: boolean;
   exact?: boolean;
   group?: string;
 }
@@ -89,12 +95,20 @@ const navItems: NavItem[] = [
     href: '/announcements',
     icon: <Bell className="h-5 w-5" />,
   },
+  // ── 4-0. 업무목표계획서 (간편평가 조직 전용 — 핵심목표관리 자리) ────────────
+  {
+    label: '업무목표계획서',
+    href: '/simple-plan',
+    icon: <ClipboardCheck className="h-5 w-5" />,
+    simpleEvalMenu: true,
+  },
   // ── 4. 핵심목표관리(또는 진행현황) ────────────
   {
     label: '핵심목표관리',
     href: '/goals',
     icon: <Target className="h-5 w-5" />,
     roles: ['MEMBER', 'TEAM_LEAD'],
+    hideForSimpleEvalTarget: true,
   },
   {
     label: '핵심목표 진행현황',
@@ -114,6 +128,7 @@ const navItems: NavItem[] = [
     href: '/tasks',
     icon: <ClipboardList className="h-5 w-5" />,
     roles: ['MEMBER', 'TEAM_LEAD', 'EXECUTIVE'],
+    hideForSimpleEvalTarget: true,
   },
   // ── 6. 승인 대기함 ───────────────────────────
   {
@@ -219,6 +234,7 @@ const navItems: NavItem[] = [
     href: '/evaluation/result',
     icon: <CheckSquare className="h-5 w-5" />,
     roles: ['MEMBER', 'TEAM_LEAD'],
+    hideForSimpleEvalTarget: true,
     exact: true,
     group: '인사고과',
   },
@@ -408,7 +424,7 @@ export default function Sidebar() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const { userProfile, effectiveEvalRole, leadsEvalUnit } = useAuth();
+  const { userProfile, effectiveEvalRole, leadsEvalUnit, simpleEval } = useAuth();
   const { activeYear, calendarYear } = useActiveYear();
   const [unreadCount, setUnreadCount] = useState(0);
   const [approvalsCount, setApprovalsCount] = useState(0);
@@ -416,6 +432,7 @@ export default function Sidebar() {
   const [weeklyNew, setWeeklyNew] = useState(false);
   const [progressDoneNew, setProgressDoneNew] = useState(false); // 전사 완료 신규
   const [formSubmitsNew, setFormSubmitsNew] = useState(false); // 전사 육성면담서·자기평가 신규 제출
+  const [simplePlanPending, setSimplePlanPending] = useState(0); // 간편평가 — 내가 승인할 업무목표계획서 수
   // 모바일 전체메뉴 드로어 — 경로가 바뀌면 자동으로 닫는다.
   const [mobileOpen, setMobileOpen] = useState(false);
   useEffect(() => { setMobileOpen(false); }, [pathname]);
@@ -534,6 +551,23 @@ export default function Sidebar() {
     return () => { cancelled = true; };
   }, [userProfile, pathname]);
 
+  // 간편평가 — 내 승인 차례인 업무목표계획서 수(범위 안 조직의 책임자만 조회). 화면에서 승인·반려하면 다시 센다.
+  const leadsSimpleEvalScope = simpleEval.leadsScope;
+  useEffect(() => {
+    if (!userProfile || !leadsSimpleEvalScope) return;
+    let cancelled = false;
+    const refresh = () => {
+      getSimplePlanSummary(activeYear)
+        .then(s => { if (!cancelled) setSimplePlanPending(s.pendingMine); })
+        .catch(() => { /* 무시 */ });
+    };
+    refresh();
+    window.addEventListener('simple-plan-changed', refresh);
+    return () => { cancelled = true; window.removeEventListener('simple-plan-changed', refresh); };
+  }, [userProfile, leadsSimpleEvalScope, activeYear, pathname]);
+  // 책임자가 아니게 되면(조직 변경 등) 남아 있는 숫자를 보이지 않는다
+  const simplePlanBadge = leadsSimpleEvalScope ? simplePlanPending : 0;
+
   async function handleLogout() {
     await signOut();
     router.replace('/login');
@@ -542,6 +576,13 @@ export default function Sidebar() {
   const visibleItemsRaw = navItems.filter(item => {
     // 평가단위 리더는 '인사평가(2차 의견)' 메뉴 숨김 — 평가등급확정으로 일원화
     if (item.hideIfLeadsEvalUnit && leadsEvalUnit) return false;
+    // 간편평가 대상자는 핵심목표관리·주간업무보고·평가결과 확인을 쓰지 않는다
+    if (item.hideForSimpleEvalTarget && simpleEval.isTarget) return false;
+    // 업무목표계획서 — 대상자, 범위 안 조직의 책임자, (지정 조직이 있을 때) HR 마스터·최고관리자
+    if (item.simpleEvalMenu) {
+      return simpleEval.isTarget || simpleEval.leadsScope
+        || (simpleEval.anyOrg && (!!userProfile?.isHrMaster || userProfile?.role === 'CEO'));
+    }
     // 역할·HR·평가권한 제한이 모두 없으면 전체 표시
     if (!item.roles && !item.requireHrAdmin && !item.requireHrMaster && !item.evalRoles && !item.showIfLeadsEvalUnit) return true;
     // 역할 조건: roles 배열이 있을 때만 체크
@@ -650,6 +691,11 @@ export default function Sidebar() {
                       {approvalsCount > 99 ? '99+' : approvalsCount}
                     </span>
                   )}
+                  {item.href === '/simple-plan' && simplePlanBadge > 0 && (
+                    <span className="rounded-full bg-red-500 text-white text-[10px] font-bold min-w-[18px] h-[18px] inline-flex items-center justify-center px-1.5" title="승인할 계획서">
+                      {simplePlanBadge > 99 ? '99+' : simplePlanBadge}
+                    </span>
+                  )}
                   {item.href === '/announcements' && announcementsNew && (
                     <span className="h-2 w-2 rounded-full bg-red-500" title="새 공지" />
                   )}
@@ -734,7 +780,7 @@ export default function Sidebar() {
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 flex items-stretch border-t border-gray-200 bg-white/95 backdrop-blur pb-[env(safe-area-inset-bottom)]">
         {bottomItems.map(item => {
           const active = isItemActive(item.href);
-          const badge = (item.href === '/approvals' && approvalsCount > 0) || (item.href === '/tasks' && weeklyNew) || (item.href === '/progress/company' && progressDoneNew) || (item.href === '/mentoring/all' && formSubmitsNew);
+          const badge = (item.href === '/approvals' && approvalsCount > 0) || (item.href === '/simple-plan' && simplePlanBadge > 0) || (item.href === '/tasks' && weeklyNew) || (item.href === '/progress/company' && progressDoneNew) || (item.href === '/mentoring/all' && formSubmitsNew);
           return (
             <Link key={item.href} href={item.href} title={item.label} aria-label={item.label}
               className={cn('relative flex flex-1 items-center justify-center py-3',

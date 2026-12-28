@@ -302,7 +302,8 @@ export async function deleteOrganization(id: string) {
   const refs = await countOrgReferences(id);
   const historicalRefs = refs.goals + refs.weeklyTasks + refs.annualGoals + refs.orgEvaluations
     + refs.individualEvals + refs.selfEvals + refs.mentoringForms + refs.yearEndEvals
-    + refs.oneOnOnes + refs.orgGradeHistories + refs.divisionGradeQuotas;
+    + refs.oneOnOnes + refs.orgGradeHistories + refs.divisionGradeQuotas
+    + (refs.simpleEvalSheets ?? 0);
   // 참조 수를 다 세지 못했으면(incomplete) 참조가 있을 수 있다고 보고 보관한다 — 되돌릴 수 없는 삭제를 피한다.
   if (historicalRefs > 0 || refs.incomplete) {
     await updateDoc(doc(db, COLLECTIONS.ORGANIZATIONS, id), {
@@ -335,6 +336,7 @@ export async function countOrgReferences(orgId: string): Promise<{
   oneOnOnes: number;
   orgGradeHistories: number;
   divisionGradeQuotas: number;
+  simpleEvalSheets?: number; // 간편평가 업무목표계획서 — 서버만 읽을 수 있어 서버 집계에만 들어 있다
   incomplete?: boolean;     // 일부 컬렉션을 세지 못함 — 0 으로 보여도 참조가 없다고 단정할 수 없다
 }> {
   // 서버에서 센다 — 화면(호출자) 권한으로는 평가·1on1 등 일부 컬렉션을 읽지 못해 0 으로 집계되고,
@@ -3306,6 +3308,8 @@ const NOTIFICATION_CAP = 100;
 const EMAIL_NOTIFY_TYPES = new Set<string>([
   'GOAL_SUBMITTED', 'COMPLETION_REQUESTED', 'ABANDON_REQUESTED',   // 결재 요청 → 승인자
   'GOAL_APPROVED', 'GOAL_REJECTED',                                 // 최종 결과 → 본인
+  'SIMPLE_PLAN_SUBMITTED',                                          // 간편평가 계획서 승인 요청 → 승인자
+  'SIMPLE_PLAN_APPROVED', 'SIMPLE_PLAN_REJECTED',                   // 간편평가 계획서 결과 → 본인
   'SELF_EVAL_SUBMITTED', 'MENTORING_SUBMITTED',                     // 평가 라인 제출 → 검토자
   'EVAL_LEAD_REVIEWED', 'EVAL_HQ_REVIEWED',                         // 평가 단계 전달 → 상위자
   'EVALUATION_PUBLISHED',                                           // 평가결과 공개 → 본인

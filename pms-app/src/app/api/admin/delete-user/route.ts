@@ -27,6 +27,7 @@ const USER_DATA_COLLECTIONS = [
   'progressUpdates',
   'notifications',
   'awards',
+  'simpleEvalSheets', // 간편평가 업무목표계획서(2026-12-28)
 ];
 
 // 이관 대상 활성 목표 상태 (이외 상태는 백업+삭제)

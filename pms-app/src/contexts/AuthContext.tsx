@@ -16,6 +16,7 @@ import { db } from '@/lib/firebase';
 import { getUser, updateUser, getOrganizations, getLocalSessionId, registerActiveSession, isLocalDevHost, COLLECTIONS } from '@/lib/firestore';
 import { getEffectiveEvalRole, type EffectiveEvalRole } from '@/lib/approval-filters';
 import { leadsAnyEvalUnit } from '@/lib/org-eval';
+import { isSimpleEvalTarget, leadsSimpleEvalOrg, anySimpleEvalOrg } from '@/lib/simple-eval';
 import { useIdleLogout } from '@/hooks/useIdleLogout';
 import type { User, UserRole, Organization } from '@/types';
 
@@ -30,7 +31,22 @@ interface AuthContextValue {
   effectiveEvalRole: EffectiveEvalRole;
   /** 평가 단위 조직(부문/지정 본부 등)의 리더인가 — 평가등급확정 화면 진입·메뉴 노출 판단 */
   leadsEvalUnit: boolean;
+  /** 간편평가(lib/simple-eval.ts) — 메뉴·화면 분기용. 실제 열람·승인 권한은 서버가 따진다 */
+  simpleEval: SimpleEvalFlags;
 }
+
+export interface SimpleEvalFlags {
+  /** 조직 목록을 읽어 판정이 끝났는가(읽기 실패 포함) — 끝나기 전에는 아래 값이 모두 false 다 */
+  ready: boolean;
+  /** 본인이 간편평가 대상자인가 */
+  isTarget: boolean;
+  /** 본인이 간편평가 범위 안 조직의 책임자인가 */
+  leadsScope: boolean;
+  /** 간편평가로 지정된 조직이 하나라도 있는가 */
+  anyOrg: boolean;
+}
+
+const NO_SIMPLE_EVAL: SimpleEvalFlags = { ready: false, isTarget: false, leadsScope: false, anyOrg: false };
 
 const AuthContext = createContext<AuthContextValue>({
   firebaseUser: null,
@@ -41,6 +57,7 @@ const AuthContext = createContext<AuthContextValue>({
   previewKey: null,
   effectiveEvalRole: 'MEMBER',
   leadsEvalUnit: false,
+  simpleEval: NO_SIMPLE_EVAL,
 });
 
 // ── 역할별 미리보기 유저 ──
@@ -69,11 +86,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [previewKey, setPreviewKey] = useState<string | null>(IS_MOCK ? 'MEMBER' : null);
   const [loading, setLoading] = useState(!IS_MOCK);
   const [allOrgs, setAllOrgs] = useState<Organization[]>([]);
+  // 조직 목록을 읽었는가(실패 포함) — 간편평가 대상 여부로 화면을 가르는 곳이 판정 전에 표준 화면을 먼저 그리지 않게 한다
+  const [orgsReady, setOrgsReady] = useState(IS_MOCK);
 
   // 조직 목록 로드 — effectiveEvalRole 산출용 (로그인 후 1회, 조직 변경 시는 새로고침으로 반영)
   useEffect(() => {
     if (IS_MOCK || !realProfile) return;
-    getOrganizations().then(setAllOrgs).catch(() => {});
+    getOrganizations().then(setAllOrgs).catch(() => {}).finally(() => setOrgsReady(true));
   }, [realProfile]);
 
   useEffect(() => {
@@ -137,6 +156,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const leadsEvalUnit: boolean = !!userProfile && leadsAnyEvalUnit(userProfile.id, allOrgs);
 
+  const simpleEval: SimpleEvalFlags = userProfile && orgsReady
+    ? {
+        ready: true,
+        isTarget: isSimpleEvalTarget(userProfile, allOrgs),
+        leadsScope: leadsSimpleEvalOrg(userProfile.id, allOrgs),
+        anyOrg: anySimpleEvalOrg(allOrgs),
+      }
+    : NO_SIMPLE_EVAL;
+
   // E-4: 세션 비활성 자동 로그아웃 (5분) — 로그인 상태에만 활성
   useIdleLogout({ enabled: !IS_MOCK && !!firebaseUser });
 
@@ -176,7 +204,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [firebaseUser]);
 
   return (
-    <AuthContext.Provider value={{ firebaseUser, userProfile, realProfile, loading, previewAs, previewKey, effectiveEvalRole, leadsEvalUnit }}>
+    <AuthContext.Provider value={{ firebaseUser, userProfile, realProfile, loading, previewAs, previewKey, effectiveEvalRole, leadsEvalUnit, simpleEval }}>
       {children}
     </AuthContext.Provider>
   );

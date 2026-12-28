@@ -1,7 +1,9 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import { getActiveOrganizations, createOrganization, updateOrganization, deleteOrganization, getAllUsers, countOrgReferences, abandonGoalsForOrg } from '@/lib/firestore';
+import React, { useEffect, useRef, useState } from 'react';
+import { getActiveOrganizations, createOrganization, updateOrganization, deleteOrganization, getAllUsers, countOrgReferences, abandonGoalsForOrg, createAuditLog } from '@/lib/firestore';
+import { anySimpleEvalOrg, canFlagSimpleEval, simpleEvalRoot, simpleEvalSectionWeights, SIMPLE_EVAL_DEFAULT_WEIGHTS } from '@/lib/simple-eval';
+import { getSimpleEvalLockInfo } from '@/lib/simple-eval-client';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import Header from '@/components/layout/Header';
@@ -38,7 +40,14 @@ const EMPTY_FORM = {
   leaderId: null as string | null,
   displayOrder: '' as string, // 입력 편의를 위해 string 으로 다루다 저장 시 number 변환
   isEvalUnit: false,          // 조직평가 단위 (본부를 부문처럼 평가)
+  isSimpleEval: false,        // 간편평가 지정 (본부·팀) — lib/simple-eval.ts
+  simpleTask: SIMPLE_EVAL_DEFAULT_WEIGHTS.task, // 간편평가 과제평가 가중치(%) — 일반업무는 100 에서 뺀 값
 };
+
+/** 간편평가 설정을 바꿔도 되는지 — 올해 승인 요청·확정된 업무목표계획서가 있으면 잠근다 */
+type SimpleLock =
+  | { state: 'ok' | 'checking' | 'error' }
+  | { state: 'locked'; year: number; submitted: number };
 
 // ── 트리 빌더 ────────────────────────────────────
 interface OrgTreeNode {
@@ -112,6 +121,8 @@ function OrganizationsContent() {
   const [leaderSearch, setLeaderSearch] = useState('');
   const [parentSearch, setParentSearch] = useState('');
   const [expandedOrgs, setExpandedOrgs] = useState<Record<string, boolean>>({});
+  const [simpleLock, setSimpleLock] = useState<SimpleLock>({ state: 'ok' });
+  const simpleLockReq = useRef(0); // 늦게 도착한 이전 조직의 응답을 버리기 위한 번호
 
   async function load() {
     try {
@@ -130,6 +141,8 @@ function OrganizationsContent() {
   function openNew() {
     setEditing(null);
     setForm(EMPTY_FORM);
+    simpleLockReq.current += 1;
+    setSimpleLock({ state: 'ok' });
     setLeaderSearch('');
     setParentSearch('');
     setShowDialog(true);
@@ -142,7 +155,23 @@ function OrganizationsContent() {
       displayOrder: org.displayOrder != null ? String(org.displayOrder) : '',
       // 부문은 기본 체크(명시적으로 해제한 경우만 false), 본부는 기본 미체크
       isEvalUnit: org.type === 'DIVISION' ? org.isEvalUnit !== false : !!org.isEvalUnit,
+      isSimpleEval: org.isSimpleEval === true,
+      simpleTask: simpleEvalSectionWeights(org).task,
     });
+    // 간편평가 조직이 하나라도 있으면, 이 조직 범위에 올해 승인 요청·확정된 계획서가 있는지 서버에 묻는다.
+    // 있으면 간편평가 체크와 가중치를 바꾸지 못하게 잠근다(확인에 실패해도 잠근다).
+    const req = ++simpleLockReq.current;
+    if (anySimpleEvalOrg(orgs)) {
+      setSimpleLock({ state: 'checking' });
+      getSimpleEvalLockInfo(org.id)
+        .then(r => {
+          if (simpleLockReq.current !== req) return;
+          setSimpleLock(r.submitted > 0 ? { state: 'locked', year: r.year, submitted: r.submitted } : { state: 'ok' });
+        })
+        .catch(() => { if (simpleLockReq.current === req) setSimpleLock({ state: 'error' }); });
+    } else {
+      setSimpleLock({ state: 'ok' });
+    }
     setLeaderSearch('');
     setParentSearch('');
     setShowDialog(true);
@@ -151,6 +180,32 @@ function OrganizationsContent() {
   async function handleSave() {
     if (activeYearLocked) { toast.error(`${activeYear}년은 확정된 연도입니다. 확정 해제 후 조직을 변경하세요.`); return; }
     if (!form.name) { toast.error('조직명을 입력하세요.'); return; }
+    // 간편평가 — 상위 조직이 지정되어 있으면 이 조직의 값은 건드리지 않는다(상위 지정을 따른다)
+    const simpleInherited = !!simpleEvalRoot(form.parentId, orgs);
+    const wasSimple = editing?.isSimpleEval === true;
+    const willSimple = simpleInherited ? wasSimple : (canFlagSimpleEval(form.type) && form.isSimpleEval);
+    const prevWeights = simpleEvalSectionWeights(editing);
+    const nextWeights = { task: form.simpleTask, general: 100 - form.simpleTask };
+    const simpleFlagChanged = wasSimple !== willSimple;
+    const simpleWeightsChanged = wasSimple && willSimple && !simpleInherited && prevWeights.task !== nextWeights.task;
+    if ((simpleFlagChanged || simpleWeightsChanged) && simpleLock.state !== 'ok') {
+      toast.error(simpleLock.state === 'locked'
+        ? '승인 요청·확정된 업무목표계획서가 있어 간편평가 설정을 바꿀 수 없습니다.'
+        : '제출된 업무목표계획서를 확인하지 못해 간편평가 설정을 바꿀 수 없습니다. 창을 닫고 다시 열어 주세요.');
+      return;
+    }
+    if (willSimple && !simpleInherited && (!Number.isInteger(form.simpleTask) || form.simpleTask < 0 || form.simpleTask > 100)) {
+      toast.error('간편평가 가중치는 0~100 사이 정수로 입력하세요.');
+      return;
+    }
+    // 처음부터 간편평가와 무관한 조직에는 값을 쓰지 않는다(기존 문서에 새 칸을 만들지 않는다)
+    const simplePatch = simpleInherited || (!willSimple && !wasSimple)
+      ? {}
+      : { isSimpleEval: willSimple, ...(willSimple ? { simpleEvalWeights: nextWeights } : {}) };
+    // 간편평가 조직은 조직평가(등급·쿼터)를 하지 않는다 — 본부를 간편평가로 지정하면 조직평가 단위에서 뺀다
+    const evalUnit = (form.type === 'HEADQUARTERS' || form.type === 'DIVISION')
+      ? (form.isEvalUnit && !(willSimple && !simpleInherited))
+      : false;
     // 조직 부모/타입 변경 시 — 기존 목표 처리 옵션 제공 (v0.75 B14)
     let shouldAbandonGoals = false;
     if (editing) {
@@ -177,6 +232,17 @@ function OrganizationsContent() {
         }
       }
     }
+    // 간편평가 지정·해제·가중치 변경은 감사 로그에 남긴다(실패해도 저장은 그대로 둔다)
+    const logSimpleEvalChange = (orgId: string) => {
+      if (!userProfile || !(simpleFlagChanged || simpleWeightsChanged)) return;
+      const details = simpleFlagChanged
+        ? (willSimple ? `간편평가 지정 (과제평가 ${nextWeights.task}% · 일반업무 ${nextWeights.general}%)` : '간편평가 해제')
+        : `간편평가 가중치 변경: 과제평가 ${prevWeights.task}% → ${nextWeights.task}% · 일반업무 ${prevWeights.general}% → ${nextWeights.general}%`;
+      createAuditLog({
+        action: 'SIMPLE_EVAL_CHANGE', actorId: userProfile.id, actorName: userProfile.name,
+        targetId: orgId, targetName: form.name, details,
+      }).catch(err => console.warn('[조직 관리] 간편평가 변경 감사 로그 실패:', err));
+    };
     setSaving(true);
     try {
       if (editing) {
@@ -190,19 +256,23 @@ function OrganizationsContent() {
           name: form.name, type: form.type,
           parentId: form.parentId || null,
           leaderId: form.leaderId || null,
-          isEvalUnit: (form.type === 'HEADQUARTERS' || form.type === 'DIVISION') ? form.isEvalUnit : false,
+          isEvalUnit: evalUnit,
+          ...simplePatch,
           ...(orderNum !== undefined && !Number.isNaN(orderNum) ? { displayOrder: orderNum } : {}),
         });
+        logSimpleEvalChange(editing.id);
         toast.success('조직 정보가 수정되었습니다.');
       } else {
         const orderNum = form.displayOrder.trim() === '' ? undefined : Number(form.displayOrder);
-        await createOrganization({
+        const newId = await createOrganization({
           name: form.name, type: form.type,
           parentId: form.parentId || null,
           leaderId: form.leaderId || null,
-          isEvalUnit: (form.type === 'HEADQUARTERS' || form.type === 'DIVISION') ? form.isEvalUnit : false,
+          isEvalUnit: evalUnit,
+          ...simplePatch,
           ...(orderNum !== undefined && !Number.isNaN(orderNum) ? { displayOrder: orderNum } : {}),
         });
+        logSimpleEvalChange(newId);
         toast.success('조직이 추가되었습니다.');
       }
       setShowDialog(false);
@@ -234,7 +304,8 @@ function OrganizationsContent() {
       const refs = await countOrgReferences(deleteTarget.id);
       const total = refs.goals + refs.weeklyTasks + refs.annualGoals + refs.orgEvaluations
         + refs.individualEvals + refs.selfEvals + refs.mentoringForms
-        + refs.yearEndEvals + refs.oneOnOnes + refs.orgGradeHistories + refs.divisionGradeQuotas;
+        + refs.yearEndEvals + refs.oneOnOnes + refs.orgGradeHistories + refs.divisionGradeQuotas
+        + (refs.simpleEvalSheets ?? 0);
       if (total > 0) {
         const details = [
           refs.goals > 0 ? `핵심목표 ${refs.goals}건` : '',
@@ -248,6 +319,7 @@ function OrganizationsContent() {
           refs.oneOnOnes > 0 ? `1on1 ${refs.oneOnOnes}건` : '',
           refs.orgGradeHistories > 0 ? `조직등급이력 ${refs.orgGradeHistories}건` : '',
           refs.divisionGradeQuotas > 0 ? `등급쿼터 ${refs.divisionGradeQuotas}건` : '',
+          (refs.simpleEvalSheets ?? 0) > 0 ? `업무목표계획서 ${refs.simpleEvalSheets}건` : '',
         ].filter(Boolean).join(', ');
         if (!confirm(
           `이 조직에 연결된 이력 데이터가 있습니다.\n  ${details}\n\n` +
@@ -278,6 +350,18 @@ function OrganizationsContent() {
     return ids;
   }
   const excludedFromParent = editing ? getDescendantIds(editing.id) : [];
+
+  // 간편평가 — 조직 목록의 배지와 편집 창의 체크칸 상태
+  const simpleRootOf = (org: Organization) => {
+    const root = simpleEvalRoot(org.id, orgs);
+    return root ? orgs.find(o => o.id === root.id) ?? null : null;
+  };
+  const formSimpleRoot = (() => {
+    const root = showDialog ? simpleEvalRoot(form.parentId, orgs) : null;
+    return root ? orgs.find(o => o.id === root.id) ?? null : null;
+  })();
+  const simpleLocked = simpleLock.state !== 'ok';
+  const ownSimpleOn = !formSimpleRoot && canFlagSimpleEval(form.type) && form.isSimpleEval;
 
   const treeNodes = buildOrgTree(orgs);
   const memberCountMap = users.reduce<Record<string, number>>((acc, u) => {
@@ -365,6 +449,16 @@ function OrganizationsContent() {
                           <span className={`font-medium text-gray-900 ${depth === 0 ? 'text-base' : ''}`}>
                             {org.name}
                           </span>
+                          {simpleRootOf(org) && (
+                            <span
+                              className="ml-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700"
+                              title={org.isSimpleEval === true && simpleRootOf(org)?.id === org.id
+                                ? '간편평가로 지정된 조직'
+                                : `상위 조직(${simpleRootOf(org)?.name ?? ''})의 간편평가 지정을 따릅니다`}
+                            >
+                              간편평가
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3">
@@ -490,6 +584,8 @@ function OrganizationsContent() {
                   type: v as OrgType,
                   // 부문은 기본 평가 단위(체크), 본부는 기존 선택 유지, 그 외 타입은 해제
                   isEvalUnit: v === 'DIVISION' ? true : v === 'HEADQUARTERS' ? f.isEvalUnit : false,
+                  // 간편평가는 본부·팀에만 — 잠겨 있으면(제출된 계획서) 저장 때 막힌다
+                  isSimpleEval: canFlagSimpleEval(v as OrgType) ? f.isSimpleEval : false,
                 }))}>
                   {/* SelectValue 에 명시적 children 전달 — Radix 의 자동 textContent 추출 실패(편집 폼처럼 값 먼저 set 되는 케이스) 회피 */}
                   <SelectTrigger><SelectValue>{TYPE_LABEL[form.type]}</SelectValue></SelectTrigger>
@@ -537,18 +633,96 @@ function OrganizationsContent() {
                   <input
                     id="isEvalUnit"
                     type="checkbox"
-                    checked={form.isEvalUnit}
+                    checked={form.isEvalUnit && !ownSimpleOn}
+                    disabled={ownSimpleOn}
                     onChange={e => setForm(f => ({ ...f, isEvalUnit: e.target.checked }))}
                     className="mt-0.5 h-4 w-4 rounded border-gray-300"
                   />
                   <Label htmlFor="isEvalUnit" className="cursor-pointer text-sm">
                     조직평가 단위로 지정
                     <span className="block text-xs text-gray-500 font-normal mt-0.5">
-                      {form.type === 'DIVISION'
+                      {ownSimpleOn
+                        ? '간편평가 조직은 조직평가(등급·쿼터)를 하지 않으므로 지정할 수 없습니다.'
+                        : form.type === 'DIVISION'
                         ? '부문/공장은 기본 평가 단위입니다. 산하 본부가 개별 조직평가 단위로 지정된 경우 중복 평가를 막으려면 체크를 해제하세요.'
                         : '체크하면 이 본부가 부문/공장처럼 조직평가(등급·쿼터) 대상이 됩니다. 소속 인원의 조직등급은 이 본부 기준으로 표시됩니다.'}
                     </span>
                   </Label>
+                </div>
+              )}
+              {/* 간편평가 — 본부·팀. 체크한 조직과 그 아래 조직의 팀원·팀장에게 적용된다 */}
+              {canFlagSimpleEval(form.type) && (
+                <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5">
+                  <div className="flex items-start gap-2">
+                    <input
+                      id="isSimpleEval"
+                      type="checkbox"
+                      checked={formSimpleRoot ? true : form.isSimpleEval}
+                      disabled={!!formSimpleRoot || simpleLocked}
+                      onChange={e => setForm(f => ({
+                        ...f,
+                        isSimpleEval: e.target.checked,
+                        isEvalUnit: e.target.checked ? false : f.isEvalUnit,
+                      }))}
+                      className="mt-0.5 h-4 w-4 rounded border-gray-300"
+                    />
+                    <Label htmlFor="isSimpleEval" className="cursor-pointer text-sm">
+                      <span className="shrink-0 whitespace-nowrap">간편평가</span>
+                      <span className="block text-xs text-gray-500 font-normal mt-0.5">
+                        {formSimpleRoot
+                          ? `상위 조직(${formSimpleRoot.name})이 간편평가로 지정되어 있어 이 조직도 간편평가로 운영됩니다.`
+                          : '체크하면 이 조직과 아래 조직의 팀원·팀장은 핵심목표·주간업무보고·조직평가(등급) 대신 업무목표계획서를 작성해 승인받고, 연말에 항목별 점수로 평가받습니다.'}
+                      </span>
+                    </Label>
+                  </div>
+                  {ownSimpleOn && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-6 text-xs text-gray-700">
+                      <span className="w-full font-medium">구분별 가중치</span>
+                      <label className="inline-flex items-center gap-1">
+                        과제평가
+                        <Input
+                          type="number" min={0} max={100} step={1}
+                          value={form.simpleTask}
+                          disabled={simpleLocked}
+                          onChange={e => {
+                            const n = Math.floor(Number(e.target.value));
+                            setForm(f => ({ ...f, simpleTask: Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0 }));
+                          }}
+                          className="h-7 w-16 text-center"
+                          aria-label="과제평가 가중치"
+                        />
+                        %
+                      </label>
+                      <label className="inline-flex items-center gap-1">
+                        일반업무
+                        <Input
+                          type="number" min={0} max={100} step={1}
+                          value={100 - form.simpleTask}
+                          disabled={simpleLocked}
+                          onChange={e => {
+                            const n = Math.floor(Number(e.target.value));
+                            setForm(f => ({ ...f, simpleTask: 100 - (Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0) }));
+                          }}
+                          className="h-7 w-16 text-center"
+                          aria-label="일반업무 가중치"
+                        />
+                        %
+                      </label>
+                      <span className="text-gray-400">한쪽을 고치면 합이 100%가 되게 맞춰집니다 · 양식 기본값 {SIMPLE_EVAL_DEFAULT_WEIGHTS.task} / {SIMPLE_EVAL_DEFAULT_WEIGHTS.general}</span>
+                    </div>
+                  )}
+                  {simpleLock.state === 'checking' && (
+                    <p className="pl-6 text-xs text-gray-500">제출된 업무목표계획서가 있는지 확인하는 중입니다…</p>
+                  )}
+                  {simpleLock.state === 'locked' && (
+                    <p className="pl-6 text-xs text-amber-700">
+                      {simpleLock.year}년 업무목표계획서 {simpleLock.submitted}건이 승인 요청·확정 상태라 간편평가 지정과 가중치를 바꿀 수 없습니다.
+                      (작성자가 회수하거나 수정으로 되돌린 뒤에 바꿀 수 있습니다)
+                    </p>
+                  )}
+                  {simpleLock.state === 'error' && (
+                    <p className="pl-6 text-xs text-red-600">제출된 업무목표계획서를 확인하지 못했습니다. 창을 닫고 다시 열어 주세요.</p>
+                  )}
                 </div>
               )}
               {/* 부문/공장 표시 순서 — DIVISION 타입에만 노출 */}

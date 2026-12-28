@@ -35,6 +35,7 @@ const ACTION_LABEL: Record<AuditLogAction, string> = {
   AI_EVAL_CRITERIA_UPDATE: 'AI 평가기준 수정',
   YEAR_LOCK: '연도 확정',
   YEAR_UNLOCK: '연도 확정 해제',
+  SIMPLE_EVAL_CHANGE: '간편평가 지정 변경',
 };
 
 const ACTION_COLOR: Record<AuditLogAction, string> = {
@@ -55,6 +56,7 @@ const ACTION_COLOR: Record<AuditLogAction, string> = {
   AI_EVAL_CRITERIA_UPDATE: 'bg-violet-100 text-violet-700',
   YEAR_LOCK: 'bg-gray-200 text-gray-700',
   YEAR_UNLOCK: 'bg-gray-100 text-gray-600',
+  SIMPLE_EVAL_CHANGE: 'bg-emerald-100 text-emerald-700',
 };
 
 export default function AuditLogPage() {

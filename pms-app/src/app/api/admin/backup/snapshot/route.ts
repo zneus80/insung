@@ -46,6 +46,7 @@ const BACKUP_COLLECTIONS = [
   'weeklyTasks',
   'innovationActivities',
   'oneOnOnes',
+  'simpleEvalSheets', // 간편평가 업무목표계획서(2026-12-28)
 ];
 
 /** Timestamp → ISO 문자열로 직렬화 (복원 시 다시 Timestamp 로 변환) */

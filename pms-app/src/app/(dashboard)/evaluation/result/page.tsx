@@ -20,6 +20,7 @@ import type { Organization } from '@/types';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 import { compareUserByRoleHire } from '@/lib/user-sort';
+import SimpleEvalGate from '@/components/simple-eval/SimpleEvalGate';
 import type { IndividualEvaluation, OrganizationEvaluation, User } from '@/types';
 import { Lock, CheckCircle2, ChevronDown, ChevronUp } from 'lucide-react';
 
@@ -64,7 +65,10 @@ function YearTabBar({
 export default function EvaluationResultPage() {
   return (
     <AuthGuard allowedRoles={['MEMBER', 'TEAM_LEAD']}>
-      <EvaluationResultRouter />
+      {/* 간편평가 대상자는 등급·평가결과 공개가 없다 — 주소로 직접 들어와도 안내만 보여 준다 */}
+      <SimpleEvalGate title="평가결과 확인">
+        <EvaluationResultRouter />
+      </SimpleEvalGate>
     </AuthGuard>
   );
 }

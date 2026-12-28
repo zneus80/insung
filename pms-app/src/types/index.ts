@@ -23,6 +23,15 @@ export interface Organization {
    *  조직평가 대상으로 지정할 때 체크. 조직관리에서 설정. */
   isEvalUnit?: boolean;
   /**
+   * 간편평가 — 특별한 목표를 잡기 어려운 조직(예: 비서실)을 표준 평가 대신 간편평가로 운영한다. (2026-12-28)
+   * 조직관리에서 본부·팀에 체크하며, 체크한 조직과 그 아래 조직의 팀원·팀장에게 적용된다.
+   * 대상자는 핵심목표·주간업무보고 대신 '업무목표계획서'를 쓰고, 승인(·연말 평가)은 소속 조직에서
+   * 이 조직까지의 책임자가 차례대로 한다. 판정은 lib/simple-eval.ts 한곳에서 한다.
+   */
+  isSimpleEval?: boolean;
+  /** 간편평가 구분별 가중치(%) — 과제평가 / 일반업무. 합 100. 없으면 양식 기본값(20 / 80). */
+  simpleEvalWeights?: { task: number; general: number };
+  /**
    * 보관(soft-archive) 시각. 과거 연도 데이터(목표·평가 등)가 참조하는 조직은
    * 삭제해도 doc 을 보존하여 과거 화면에서 조직명이 깨지지 않게 한다.
    * 설정되면 활성 조직 목록·트리·배정 드롭다운에서는 제외하되, 이름 해석에는 계속 사용.
@@ -684,6 +693,74 @@ export interface YearEndEval {
 }
 
 // ─────────────────────────────────────────────
+// 간편평가 — 업무목표계획서 (2026-12-28)
+//  간편평가 조직(Organization.isSimpleEval)의 팀원·팀장이 연초에 쓰는 한 장짜리 계획서.
+//  문서는 서버(/api/simple-eval/plan)만 읽고 쓴다 — 화면은 서버가 내려준 내용만 본다.
+// ─────────────────────────────────────────────
+/** 구분 — 과제평가 / 일반업무 */
+export type SimplePlanSection = 'TASK' | 'GENERAL';
+
+export interface SimplePlanItem {
+  id: string;
+  section: SimplePlanSection;
+  /** 목표(평가)항목 */
+  title: string;
+  /** 가중치(%) — 정수. 구분별 합이 구분 가중치와 같아야 승인 요청할 수 있다 */
+  weight: number;
+  /** 달성목표 세부내용 */
+  detail: string;
+  /** 추진 일정 */
+  schedule: string;
+}
+
+/** 작성 중 → 승인 요청 중 → 확정 / 반려 */
+export type SimplePlanStatus = 'DRAFT' | 'PENDING' | 'APPROVED' | 'REJECTED';
+
+/** 승인 기록 — 어느 조직의 책임자 단계에서 누가 승인했는지 */
+export interface SimplePlanApproval {
+  orgId: string;
+  /** 단계 호칭(팀장·실장 등) — 승인 당시 표기 */
+  label: string;
+  by: string;
+  byName: string;
+  at: Date;
+}
+
+export interface SimplePlanEvent {
+  type: 'SUBMITTED' | 'APPROVED' | 'REJECTED' | 'WITHDRAWN' | 'REOPENED';
+  by: string;
+  byName: string;
+  at: Date;
+  /** 승인·반려 단계 호칭 */
+  label?: string;
+  /** 반려 사유 등 */
+  note?: string;
+}
+
+export interface SimpleEvalSheet {
+  id: string;               // `${userId}_${year}`
+  userId: string;
+  cycleYear: number;
+  /** 저장 시점의 소속 조직 */
+  organizationId: string;
+  /** 저장 시점의 간편평가 지정 조직 */
+  rootOrgId: string;
+  /** 저장 시점의 구분별 가중치(%) */
+  sectionWeights: { task: number; general: number };
+  items: SimplePlanItem[];
+  status: SimplePlanStatus;
+  /** 이번 승인 요청에서 받은 승인(아래 단계부터). 회수·반려·수정 시 비운다 */
+  approvals: SimplePlanApproval[];
+  rejection?: { orgId: string; label: string; by: string; byName: string; at: Date; reason: string } | null;
+  submittedAt?: Date | null;
+  approvedAt?: Date | null;
+  /** 진행 이력(최근 것만 보관) */
+  history?: SimplePlanEvent[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+// ─────────────────────────────────────────────
 // 공지사항
 // ─────────────────────────────────────────────
 // ─────────────────────────────────────────────
@@ -700,6 +777,7 @@ export type AuditLogAction =
   | 'BACKUP_FAILED'      // 백업 실패 (자동 감지 — D-4)
   | 'USER_DELETE'        // 사용자 삭제
   | 'USER_LEAVE_CHANGE'  // 휴직·복직 처리 (인사평가 대상 제외/복귀)
+  | 'SIMPLE_EVAL_CHANGE' // 조직의 간편평가 지정·해제·구분 가중치 변경 (조직 관리)
   | 'EVAL_GRADE_CHANGE'  // 평가 등급 변경 — 핵심 확정 이벤트 (D-3)
   | 'READ_ANOMALY_DETECTED'  // 평가 데이터 대량 read 이상 탐지
   | 'PRIVILEGE_CHANGE_DETECTED'  // 사용자 역할·HR 권한·조직 책임자 변경 감지 (자동 스캔)
@@ -786,6 +864,9 @@ export type NotificationType =
   | 'ABANDON_APPROVED' | 'ABANDON_LEAD_APPROVED' | 'ABANDON_REJECTED'
   | 'COMPLETION_APPROVED' | 'COMPLETION_REJECTED'
   | 'GOAL_SUBMITTED' | 'COMPLETION_REQUESTED' | 'ABANDON_REQUESTED'
+  | 'SIMPLE_PLAN_SUBMITTED' // 간편평가 업무목표계획서 승인 요청 → 다음 승인자
+  | 'SIMPLE_PLAN_APPROVED'  // 간편평가 업무목표계획서 확정 → 작성자
+  | 'SIMPLE_PLAN_REJECTED'  // 간편평가 업무목표계획서 반려 → 작성자
   | 'GOAL_COMMENT'        // 핵심목표 진행 코멘트 (v0.75)
   | 'WEEKLY_TASK_COMMENT' // 주간업무 팀 코멘트 (v0.75)
   | 'WEEKLY_TASK_SUBMITTED' // 주간업무보고 저장 → 조직 임원에게 알림

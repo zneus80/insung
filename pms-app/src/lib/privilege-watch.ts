@@ -41,6 +41,7 @@ interface OrgSig {
   /** 상위 조직 ID */ p: string;
   /** 유형 */ t: string;
   /** 조직평가 단위 설정: Y/N/''(미설정) */ u: string;
+  /** 간편평가 지정: 지정된 조직에만 'Y' 를 싣는다(지정되지 않은 조직과 예전에 저장된 기준에는 이 칸이 없다) */ s?: string;
 }
 export interface PrivilegeSnapshot {
   users: Record<string, UserSig>;
@@ -93,6 +94,8 @@ export function buildPrivilegeSnapshot(
       p: str(o.parentId),
       t: str(o.type),
       u: o.isEvalUnit === true ? 'Y' : o.isEvalUnit === false ? 'N' : '',
+      // 간편평가 지정 — 승인·평가자가 달라지고 표준 평가에서 빠지므로 함께 감시한다(lib/simple-eval.ts)
+      ...(o.isSimpleEval === true ? { s: 'Y' } : {}),
     };
   }
   return { users, orgs };
@@ -174,6 +177,7 @@ export function diffPrivilegeSnapshots(prev: PrivilegeSnapshot, cur: PrivilegeSn
     const name = c.n || id;
     if (!p) {
       if (c.l) out.push(`신규 조직 ${name}(${typeLabel(c.t)}): 책임자 ${userName(c.l)}`);
+      if (c.s === 'Y') out.push(`신규 조직 ${name}(${typeLabel(c.t)}): 간편평가 지정`);
       continue;
     }
     const prevLeader = alias.get(p.l) ?? p.l;
@@ -184,6 +188,7 @@ export function diffPrivilegeSnapshots(prev: PrivilegeSnapshot, cur: PrivilegeSn
       const lab = (u: string) => (u === 'Y' ? '지정' : u === 'N' ? '해제' : '미설정');
       out.push(`조직 ${name}: 조직평가 단위 ${lab(p.u)} → ${lab(c.u)}`);
     }
+    if ((p.s ?? '') !== (c.s ?? '')) out.push(`조직 ${name}: 간편평가 ${c.s === 'Y' ? '지정' : '해제'}`);
   }
   return out;
 }

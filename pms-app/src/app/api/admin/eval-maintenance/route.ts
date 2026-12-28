@@ -199,9 +199,15 @@ export async function POST(req: NextRequest) {
         count('mentoringForms'), count('yearEndEvals'), count('oneOnOnes'), count('orgGradeHistories'),
         count('divisionGradeQuotas'),
       ]);
+      // 간편평가 업무목표계획서 — 작성 당시 소속(organizationId) 또는 지정 조직(rootOrgId)으로 이 조직을 가리키는 문서
+      const [sheetsByOrg, sheetsByRoot] = await Promise.all([
+        db.collection('simpleEvalSheets').where('organizationId', '==', orgId).select().get(),
+        db.collection('simpleEvalSheets').where('rootOrgId', '==', orgId).select().get(),
+      ]);
+      const simpleEvalSheets = new Set([...sheetsByOrg.docs, ...sheetsByRoot.docs].map(d => d.id)).size;
       return NextResponse.json({
         goals, weeklyTasks, annualGoals, orgEvaluations, users, childOrgs, individualEvals, selfEvals,
-        mentoringForms, yearEndEvals, oneOnOnes, orgGradeHistories, divisionGradeQuotas,
+        mentoringForms, yearEndEvals, oneOnOnes, orgGradeHistories, divisionGradeQuotas, simpleEvalSheets,
       });
     }
 

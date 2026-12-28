@@ -26,6 +26,7 @@ import TaskGoalForm from '@/components/goals/TaskGoalForm';
 import type { Goal, User, Organization } from '@/types';
 import { format } from 'date-fns';
 import { clearedApprovalFields } from '@/lib/goal-approval-reset';
+import SimpleEvalGate from '@/components/simple-eval/SimpleEvalGate';
 import { ko } from 'date-fns/locale';
 
 // 특정 orgId의 모든 하위 조직 ID 반환 (자신 포함)
@@ -45,7 +46,8 @@ export default function GoalsPage() {
   if (userProfile?.role === 'EXECUTIVE' || userProfile?.role === 'CEO') {
     return <OrgGoalsView />;
   }
-  return <MyGoalsView />;
+  // 간편평가 대상자는 핵심목표 대신 업무목표계획서를 쓴다 — 주소로 직접 들어와도 안내만 보여 준다
+  return <SimpleEvalGate title="핵심목표관리"><MyGoalsView /></SimpleEvalGate>;
 }
 
 function MyGoalsView() {

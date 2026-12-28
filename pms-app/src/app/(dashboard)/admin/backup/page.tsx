@@ -382,6 +382,32 @@ function BackupContent() {
           }))
         ), '1on1');
 
+        // 간편평가 업무목표계획서 — 항목마다 한 줄(작성된 것이 있을 때만 시트를 만든다)
+        interface SimplePlanDoc {
+          userId?: string; cycleYear?: number; organizationId?: string; status?: string; approvedAt?: unknown;
+          approvals?: { label?: string; byName?: string }[];
+          items?: { section?: string; title?: string; weight?: number; detail?: string; schedule?: string }[];
+        }
+        const SIMPLE_PLAN_STATUS: Record<string, string> = { DRAFT: '작성 중', PENDING: '승인 요청 중', APPROVED: '확정', REJECTED: '반려' };
+        const simplePlanRows = ((collMap.simpleEvalSheets ?? []) as SimplePlanDoc[]).flatMap(s => {
+          const base = {
+            '대상자': userMap[s.userId ?? ''] ?? s.userId ?? '', '연도': s.cycleYear ?? '',
+            '소속': orgMap[s.organizationId ?? ''] ?? '', '상태': SIMPLE_PLAN_STATUS[s.status ?? ''] ?? s.status ?? '',
+            '승인': (s.approvals ?? []).map(a => `${a.label ?? ''} ${a.byName ?? ''}`.trim()).join(' → '),
+            '확정일': fmtDate(s.approvedAt),
+          };
+          const items = Array.isArray(s.items) && s.items.length > 0 ? s.items : [null];
+          return items.map(it => ({
+            ...base,
+            '구분': it ? (it.section === 'TASK' ? '과제평가' : '일반업무') : '',
+            '목표(평가)항목': it?.title ?? '', '가중치(%)': it?.weight ?? '',
+            '달성목표 세부내용': it?.detail ?? '', '추진 일정': it?.schedule ?? '',
+          }));
+        });
+        if (simplePlanRows.length > 0) {
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(simplePlanRows), '업무목표계획서');
+        }
+
         // ⑯ 통계 (메타)
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
           Object.entries(snapshot.stats ?? {}).map(([k, v]) => ({ '컬렉션': k, '문서 수': v }))

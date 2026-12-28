@@ -214,3 +214,29 @@
 [data-sonner-toast] [data-close-button] {
   opacity: 1 !important;
 }
+
+/* 간편평가 업무목표계획서 인쇄 (2026-12-28)
+   인쇄용 양식은 body 바로 아래에 그려지고 화면에서는 보이지 않는다. 업무목표계획서 화면에서 인쇄를 누른 동안만
+   (html·body 에 simple-plan-printing 표시) 나머지 화면을 감추고 양식만 A4 가로로 찍는다.
+   표시가 없을 때는 아무 규칙도 걸리지 않으므로 다른 화면의 인쇄에는 영향이 없다. */
+@page simple-plan {
+  size: A4 landscape;
+  margin: 10mm;
+}
+.simple-plan-print-root {
+  display: none;
+}
+@media print {
+  html.simple-plan-printing,
+  html.simple-plan-printing body {
+    height: auto !important;
+    background: #fff !important;
+  }
+  body.simple-plan-printing > :not(.simple-plan-print-root) {
+    display: none !important;
+  }
+  body.simple-plan-printing > .simple-plan-print-root {
+    display: block !important;
+    page: simple-plan;
+  }
+}

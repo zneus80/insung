@@ -34,6 +34,8 @@ import {
 import { toast } from 'sonner';
 import { findDescendantIds } from '@/components/goals/OrgGoalTree';
 import { getMyScopeOrgIds } from '@/lib/approval-filters';
+import { simpleEvalOrgIds } from '@/lib/simple-eval';
+import SimpleEvalGate from '@/components/simple-eval/SimpleEvalGate';
 import type {
   WeeklyTask, SimpleTaskItem, LeadCommentEntry, User, Organization, Goal,
 } from '@/types';
@@ -103,7 +105,8 @@ export default function TasksPage() {
   if (!userProfile) return null;
   if (userProfile.role === 'EXECUTIVE') return <OrgTasksView allOrgs={false} />;
   if (userProfile.role === 'CEO') return <OrgTasksView allOrgs />;
-  return <MemberTasksPage />;
+  // 간편평가 대상자는 주간업무보고를 쓰지 않는다 — 열기만 해도 그 주 문서가 만들어지므로 화면을 그리지 않는다
+  return <SimpleEvalGate title="주간업무보고"><MemberTasksPage /></SimpleEvalGate>;
 }
 
 // ── 팀원 / 팀장 페이지 ─────────────────────────────────────
@@ -1601,6 +1604,8 @@ function OrgTasksView({ allOrgs: isAllOrgs }: { allOrgs: boolean }) {
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTeamId, setActiveTeamId] = useState<string | null>(null);
+  // 간편평가 조직(주간업무보고를 쓰지 않는다)은 팀 탭에서 뺀다 — lib/simple-eval.ts
+  const [simpleEvalOrgs, setSimpleEvalOrgs] = useState<Set<string>>(new Set());
   const { start, end } = getWeekRange(year, week);
   const isCurrentWeek = year === today.year && week === today.week;
 
@@ -1609,6 +1614,7 @@ function OrgTasksView({ allOrgs: isAllOrgs }: { allOrgs: boolean }) {
     setLoading(true);
     (async () => {
       const [allUsersList, allOrgsList] = await Promise.all([getAllUsers(), getOrganizations().then(os => os.filter(o => !o.archivedAt))]);
+      setSimpleEvalOrgs(simpleEvalOrgIds(allOrgsList));
       const scopeOrgIds: string[] = isAllOrgs
         ? allOrgsList.map(o => o.id)
         : (() => {
@@ -1625,6 +1631,7 @@ function OrgTasksView({ allOrgs: isAllOrgs }: { allOrgs: boolean }) {
   // 산하 팀 목록 — TEAM + 작성 대상자 있는 HEADQUARTERS, 트리 DFS 정렬
   const teams = (() => {
     const filtered = orgs.filter(o => {
+      if (simpleEvalOrgs.has(o.id)) return false;
       if (o.type === 'TEAM') return true;
       if (o.type === 'HEADQUARTERS') {
         // 본부 주간보고 탭은 '본부 소속으로 실제 작성하는 인원'이 있을 때만.
