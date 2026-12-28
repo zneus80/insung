@@ -476,7 +476,7 @@ gcloud run deploy insung-pms \
 - 이전 주 `willDoItems` → 이번 주 `hasDoneItems` 자동 이월
   - **연도 경계 (2026-12-28 개발자 결정)**: 핵심목표는 연도 단위로 마무리한다 — 그 해 마지막 주차의 계획(Will Do) 중 핵심목표에 연결된 항목은
     다음 해 첫 주 실적으로 넘기지 않는다(연도 전환 전·후 같은 규칙). 일반업무 계획은 종전대로 넘긴다.
-    판정은 `lib/weekly-carry.ts` `carryableWillDo` 한곳에서 하고, 마지막 주차 화면에는 작성자에게 안내 문구를 보여 준다.
+    판정은 `lib/weekly-carry.ts` `carryableWillDo` 한곳에서 하고, 마지막 주차 화면에는 작성자에게 안내 문구를 보여 준다(그 주차에 핵심업무 칸이 떠 있는 팀만 — 칸 표시와 같은 판정 `goalsToShowFor`).
 - `editingKey` 패턴: `'hd-new'` / `'wd-new'` / `'hd-{uuid}'` / `'wd-{uuid}'`
 - Firestore 규칙 업데이트: `weeklyTasks` update 조건을 `hasDoneItems`/`willDoItems` 기준으로 수정 후 배포
 - 평가 페이지(`evaluation/page.tsx`, `evaluation/team/page.tsx`)도 동일 필드 기준으로 업데이트

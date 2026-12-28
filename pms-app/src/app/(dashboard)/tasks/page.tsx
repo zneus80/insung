@@ -1383,6 +1383,9 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
   // 렌더 전용(M 숨김 적용) — 저장은 원본 state(hasDoneItems/willDoItems)로 하여 M 항목 보존.
   const hdView = viewItems(hasDoneItems);
   const wdView = viewItems(willDoItems);
+  // 연말 안내 — '다음 주 계획'에 핵심업무(목표) 칸이 실제로 떠 있을 때만 보인다.
+  // 칸 표시와 같은 판정(goalsToShowFor)을 쓴다: 목표가 모두 이전 주에 완료된 팀은 칸이 없으므로 안내도 없다.
+  const showYearEndNotice = yearEndWeek && editable && !isBodyLocked && !preActive && goalsToShowFor(wdView).length > 0;
 
   return (
     <div className="space-y-5">
@@ -1421,7 +1424,7 @@ function TeamWeeklyForm({ orgId, year, week, editable, currentUser, showCollabTF
         </div>
       )}
 
-      {yearEndWeek && editable && !isBodyLocked && !preActive && activeGoals.length > 0 && (
+      {showYearEndNotice && (
         <div className="flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-700">
           <Info className="h-4 w-4 shrink-0 mt-0.5 text-blue-500" />
           <span>
