@@ -16,7 +16,7 @@ import { db } from '@/lib/firebase';
 import { getUser, updateUser, getOrganizations, getLocalSessionId, registerActiveSession, isLocalDevHost, COLLECTIONS } from '@/lib/firestore';
 import { getEffectiveEvalRole, type EffectiveEvalRole } from '@/lib/approval-filters';
 import { leadsAnyEvalUnit } from '@/lib/org-eval';
-import { isSimpleEvalTarget, leadsSimpleEvalOrg, anySimpleEvalOrg } from '@/lib/simple-eval';
+import { isSimpleEvalTarget, leadsSimpleEvalOrg, anySimpleEvalOrg, hidesStandardLeadMenus } from '@/lib/simple-eval';
 import { useIdleLogout } from '@/hooks/useIdleLogout';
 import type { User, UserRole, Organization } from '@/types';
 
@@ -44,9 +44,11 @@ export interface SimpleEvalFlags {
   leadsScope: boolean;
   /** 간편평가로 지정된 조직이 하나라도 있는가 */
   anyOrg: boolean;
+  /** 책임자용 표준 메뉴(승인 대기함·인사평가·평가등급확정)를 감출 사람인가 — 대상자이고 표준 조직을 맡고 있지 않다 */
+  hideLeadMenus: boolean;
 }
 
-const NO_SIMPLE_EVAL: SimpleEvalFlags = { ready: false, isTarget: false, leadsScope: false, anyOrg: false };
+const NO_SIMPLE_EVAL: SimpleEvalFlags = { ready: false, isTarget: false, leadsScope: false, anyOrg: false, hideLeadMenus: false };
 
 const AuthContext = createContext<AuthContextValue>({
   firebaseUser: null,
@@ -162,6 +164,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isTarget: isSimpleEvalTarget(userProfile, allOrgs),
         leadsScope: leadsSimpleEvalOrg(userProfile.id, allOrgs),
         anyOrg: anySimpleEvalOrg(allOrgs),
+        hideLeadMenus: hidesStandardLeadMenus(userProfile, allOrgs),
       }
     : NO_SIMPLE_EVAL;
 

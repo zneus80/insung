@@ -68,8 +68,13 @@ interface NavItem {
   showIfLeadsEvalUnit?: boolean;
   /** 평가 단위 리더면 숨김 — 본부 임원은 '인사평가(2차 의견)' 대신 평가등급확정에서 확정하므로 중복 제거 */
   hideIfLeadsEvalUnit?: boolean;
-  /** 간편평가 대상자에게는 숨김 — 핵심목표·주간업무보고·평가결과 확인을 쓰지 않는다 (lib/simple-eval.ts) */
+  /** 간편평가 대상자에게는 숨김 — 핵심목표·주간업무보고·자기평가·평가결과 확인을 쓰지 않는다 (lib/simple-eval.ts) */
   hideForSimpleEvalTarget?: boolean;
+  /**
+   * 간편평가 대상자 가운데 표준 조직을 맡고 있지 않은 사람에게는 숨김 — 책임자용 표준 메뉴(승인 대기함·인사평가·평가등급확정).
+   * 표준 조직도 함께 맡은 겸직자에게는 그대로 보인다 (lib/simple-eval.ts hidesStandardLeadMenus)
+   */
+  hideForSimpleEvalLead?: boolean;
   /** 간편평가 메뉴 — 대상자, 간편평가 범위 조직의 책임자, (지정 조직이 있을 때) HR 마스터·최고관리자에게만 */
   simpleEvalMenu?: boolean;
   exact?: boolean;
@@ -136,6 +141,7 @@ const navItems: NavItem[] = [
     href: '/approvals',
     icon: <CheckSquare className="h-5 w-5" />,
     roles: ['TEAM_LEAD', 'EXECUTIVE'],
+    hideForSimpleEvalLead: true,
   },
 
   // ── 7. 전사 업무추진현황 (CEO 제외 — CEO 는 대시보드에 임베드됨) ─
@@ -177,6 +183,7 @@ const navItems: NavItem[] = [
     href: '/self-eval',
     icon: <FileText className="h-5 w-5" />,
     roles: ['MEMBER', 'TEAM_LEAD'],
+    hideForSimpleEvalTarget: true,
     exact: true,
     group: 'EGG Meeting',
   },
@@ -196,6 +203,7 @@ const navItems: NavItem[] = [
     evalRoles: ['TEAM_LEAD', 'HQ_HEAD', 'EXEC_SUB'],
     // 평가단위 본부 임원은 '인사평가(2차 의견)' 생략 → 평가등급확정에서 직접 본부 확정
     hideIfLeadsEvalUnit: true,
+    hideForSimpleEvalLead: true,
     group: '인사고과',
   },
   {
@@ -205,6 +213,7 @@ const navItems: NavItem[] = [
     // 최상위 임원 + 평가단위(부문/지정 본부) 리더(본부 임원도 자기 본부 확정)
     evalRoles: ['EXEC_TOP'],
     showIfLeadsEvalUnit: true,
+    hideForSimpleEvalLead: true,
     exact: true,
     group: '인사고과',
   },
@@ -576,8 +585,11 @@ export default function Sidebar() {
   const visibleItemsRaw = navItems.filter(item => {
     // 평가단위 리더는 '인사평가(2차 의견)' 메뉴 숨김 — 평가등급확정으로 일원화
     if (item.hideIfLeadsEvalUnit && leadsEvalUnit) return false;
-    // 간편평가 대상자는 핵심목표관리·주간업무보고·평가결과 확인을 쓰지 않는다
+    // 간편평가 대상자는 핵심목표관리·주간업무보고·자기평가·평가결과 확인을 쓰지 않는다
     if (item.hideForSimpleEvalTarget && simpleEval.isTarget) return false;
+    // 간편평가 대상자(표준 조직을 맡고 있지 않은 사람)에게는 책임자용 표준 메뉴도 감춘다.
+    // 승인 대기함은 처리할 건이 남아 있으면 계속 보인다(간편평가 지정 전에 올라온 결재가 묻히지 않게).
+    if (item.hideForSimpleEvalLead && simpleEval.hideLeadMenus && !(item.href === '/approvals' && approvalsCount > 0)) return false;
     // 업무목표계획서 — 대상자, 범위 안 조직의 책임자, (지정 조직이 있을 때) HR 마스터·최고관리자
     if (item.simpleEvalMenu) {
       return simpleEval.isTarget || simpleEval.leadsScope

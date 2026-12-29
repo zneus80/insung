@@ -11,7 +11,7 @@ import { describe, it, expect } from 'vitest';
 import {
   simpleEvalRoot, isSimpleEvalOrg, simpleEvalOrgIds, anySimpleEvalOrg, isSimpleEvalTarget,
   simpleEvalSteps, isSimpleEvalTop, nextSimpleEvalStep, simpleEvalStepStates,
-  isSimpleEvalApproverOf, leadsSimpleEvalOrg, simpleEvalLeaderLabel,
+  isSimpleEvalApproverOf, leadsSimpleEvalOrg, leadsStandardOrg, hidesStandardLeadMenus, simpleEvalLeaderLabel,
   parseSectionWeights, simpleEvalSectionWeights, sanitizeSimplePlanItems, validateSimplePlan,
   simplePlanSectionSum, canFlagSimpleEval, orgChainUp, SIMPLE_EVAL_DEFAULT_WEIGHTS, SIMPLE_PLAN_LIMITS,
 } from '../src/lib/simple-eval.ts';
@@ -181,6 +181,58 @@ describe('승인 단계', () => {
     expect(simpleEvalLeaderLabel({ name: '기획', type: 'HEADQUARTERS' })).toBe('본부장');
     expect(simpleEvalLeaderLabel({ name: '기획', type: 'TEAM' })).toBe('팀장');
     expect(simpleEvalLeaderLabel({})).toBe('책임자');
+  });
+});
+
+describe('표준 메뉴 정리', () => {
+  // 대상자에게서 표준 평가 메뉴를 감춘다 — 본인용(자기평가 등)은 대상자면, 책임자용(승인 대기함·인사평가·평가등급확정)은
+  // 표준 조직을 맡고 있지 않을 때만 (2026-12-29)
+  it('범위 밖 조직의 책임자인지 가린다', () => {
+    expect(leadsStandardOrg('hrLead', ORGS)).toBe(true);
+    expect(leadsStandardOrg('exec', ORGS)).toBe(true);
+    expect(leadsStandardOrg('head', ORGS)).toBe(false);
+    expect(leadsStandardOrg('lead', ORGS)).toBe(false);
+    expect(leadsStandardOrg('m1', ORGS)).toBe(false);
+    expect(leadsStandardOrg(null, ORGS)).toBe(false);
+    expect(leadsStandardOrg('', ORGS)).toBe(false);
+  });
+
+  it('보관 처리된 조직의 책임자는 세지 않는다', () => {
+    expect(leadsStandardOrg('hrLead', withOrg('hr', { archivedAt: new Date() }))).toBe(false);
+  });
+
+  it('간편평가 조직만 맡은 대상자에게는 책임자용 표준 메뉴를 감춘다', () => {
+    expect(hidesStandardLeadMenus(head, ORGS)).toBe(true);
+    expect(hidesStandardLeadMenus(lead, ORGS)).toBe(true);
+    // 책임자가 아닌 팀장 직책·팀원도 대상자면 감춘다(맡은 표준 조직이 없다)
+    expect(hidesStandardLeadMenus({ ...lead, id: 'lead2' }, ORGS)).toBe(true);
+    expect(hidesStandardLeadMenus(member, ORGS)).toBe(true);
+  });
+
+  it('표준 조직도 함께 맡은 겸직자에게는 그대로 둔다', () => {
+    const both = withOrg('hr', { leaderId: 'head' });
+    expect(hidesStandardLeadMenus(head, both)).toBe(false);
+    // 간편평가 팀의 팀장이 표준 팀도 맡은 경우
+    expect(hidesStandardLeadMenus(lead, withOrg('hr', { leaderId: 'lead' }))).toBe(false);
+  });
+
+  it('대상자가 아니면 감추지 않는다', () => {
+    expect(hidesStandardLeadMenus(hrMember, ORGS)).toBe(false);
+    expect(hidesStandardLeadMenus({ id: 'hrLead', role: 'TEAM_LEAD', organizationId: 'hr', isActive: true }, ORGS)).toBe(false);
+    // 간편평가 조직에 소속된 임원은 대상자가 아니다
+    expect(hidesStandardLeadMenus({ id: 'ex2', role: 'EXECUTIVE', organizationId: 'sec', isActive: true }, ORGS)).toBe(false);
+    // 간편평가 조직의 책임자인 임원(대상자 아님)도 그대로
+    expect(hidesStandardLeadMenus({ id: 'exec', role: 'EXECUTIVE', organizationId: 'div', isActive: true }, withOrg('sec', { leaderId: 'exec' }))).toBe(false);
+    expect(hidesStandardLeadMenus({ ...head, isActive: false }, ORGS)).toBe(false);
+    expect(hidesStandardLeadMenus(null, ORGS)).toBe(false);
+    expect(hidesStandardLeadMenus(undefined, ORGS)).toBe(false);
+  });
+
+  it('지정을 해제하면 감추지 않는다', () => {
+    const off = withOrg('sec', { isSimpleEval: false });
+    expect(hidesStandardLeadMenus(head, off)).toBe(false);
+    expect(hidesStandardLeadMenus(lead, off)).toBe(false);
+    expect(leadsStandardOrg('head', off)).toBe(true);
   });
 });
 

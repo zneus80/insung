@@ -203,6 +203,22 @@ export function leadsSimpleEvalOrg(uid: string | null | undefined, orgs: SimpleO
   return orgs.some(o => !o.archivedAt && o.leaderId === uid && isSimpleEvalOrg(o.id, orgs));
 }
 
+/** uid 가 간편평가 범위 밖(표준 평가) 조직의 책임자인가 — 표준 결재·평가 메뉴를 남길지 판단 */
+export function leadsStandardOrg(uid: string | null | undefined, orgs: SimpleOrg[]): boolean {
+  if (!uid) return false;
+  return orgs.some(o => !o.archivedAt && o.leaderId === uid && !isSimpleEvalOrg(o.id, orgs));
+}
+
+/**
+ * 간편평가 대상자에게 책임자용 표준 메뉴(승인 대기함·인사평가·평가등급확정)를 감출지 — 메뉴 정리용 판단. (2026-12-29)
+ * 대상자이고, 간편평가 범위 밖 조직을 맡고 있지 않을 때 감춘다(표준 조직도 함께 맡은 겸직자는 그대로 둔다).
+ * 본인용 표준 메뉴(핵심목표관리·주간업무보고·자기평가·평가결과 확인)는 대상자면 감춘다 — isSimpleEvalTarget.
+ * 화면 자체와 서버 권한은 바꾸지 않는다.
+ */
+export function hidesStandardLeadMenus(u: SimplePerson | null | undefined, orgs: SimpleOrg[]): boolean {
+  return isSimpleEvalTarget(u, orgs) && !leadsStandardOrg(u?.id, orgs);
+}
+
 /** 구분별 가중치 값이 올바른가 — 0 이상의 정수 두 개, 합 100. 아니면 null */
 export function parseSectionWeights(raw: unknown): SectionWeights | null {
   if (!raw || typeof raw !== 'object') return null;
