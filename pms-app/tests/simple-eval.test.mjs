@@ -17,7 +17,7 @@ import {
   simplePlanSectionSum, canFlagSimpleEval, orgChainUp, SIMPLE_EVAL_DEFAULT_WEIGHTS, SIMPLE_PLAN_LIMITS,
   isValidSimpleScore, sanitizeSimpleReviewEntries, sanitizeSimpleScores, alignSimpleReviewEntries, alignSimpleScores,
   validateSimpleReview, validateSimpleScores, simpleSelfTotal, simpleScoreTotal, simpleReviewStepStates,
-  visibleSimpleScores, SIMPLE_REVIEW_LIMITS,
+  visibleSimpleScores, canViewAllSimpleEval, SIMPLE_REVIEW_LIMITS,
 } from '../src/lib/simple-eval.ts';
 
 // 회사 ─ 경영지원부문 ─ 비서실(본부·간편평가) ─ 비서팀
@@ -503,6 +503,32 @@ describe('평가 단계 표시', () => {
   });
 });
 
+describe('전체 열람 자격 — HR 마스터만 (2026-12-29)', () => {
+  it('HR 마스터 표시가 정확히 true 일 때만 인정한다', () => {
+    expect(canViewAllSimpleEval({ role: 'MEMBER', isHrAdmin: true, isHrMaster: true })).toBe(true);
+    expect(canViewAllSimpleEval({ role: 'TEAM_LEAD', isHrMaster: true })).toBe(true);
+    for (const v of [false, undefined, null, 'true', 1, {}]) expect(canViewAllSimpleEval({ isHrMaster: v })).toBe(false);
+  });
+
+  it('최고관리자·조회 권한 계정·임원·HR 관리자(마스터 아님)는 전체 열람자가 아니다', () => {
+    expect(canViewAllSimpleEval({ role: 'CEO' })).toBe(false);
+    expect(canViewAllSimpleEval({ role: 'CEO', isCeoViewer: true })).toBe(false);
+    expect(canViewAllSimpleEval({ role: 'EXECUTIVE' })).toBe(false);
+    expect(canViewAllSimpleEval({ role: 'MEMBER', isHrAdmin: true })).toBe(false);
+    expect(canViewAllSimpleEval({ role: 'HR_ADMIN' })).toBe(false);
+  });
+
+  it('최고관리자여도 HR 마스터 표시가 있으면 그 자격으로 인정한다', () => {
+    expect(canViewAllSimpleEval({ role: 'CEO', isHrMaster: true })).toBe(true);
+  });
+
+  it('사용자 정보가 없으면 아니다', () => {
+    expect(canViewAllSimpleEval(null)).toBe(false);
+    expect(canViewAllSimpleEval(undefined)).toBe(false);
+    expect(canViewAllSimpleEval({})).toBe(false);
+  });
+});
+
 describe('평가 점수 열람 범위', () => {
   const steps = simpleEvalSteps(member, ORGS); // 팀장(secTeam) → 실장(sec)
   const scores = [
@@ -525,7 +551,7 @@ describe('평가 점수 열람 범위', () => {
     expect(see('head')).toEqual(['lead', 'head']);
   });
 
-  it('전체 열람자(HR 마스터·최고관리자)는 전부 본다', () => {
+  it('전체 열람자(HR 마스터)는 전부 본다', () => {
     expect(see('master', { allAccess: true })).toEqual(['lead', 'head']);
   });
 

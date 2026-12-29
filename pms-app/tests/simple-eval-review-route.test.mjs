@@ -477,7 +477,7 @@ describe('평가 — 임시저장·수정·반려', () => {
     expect(s.body.notify).toEqual([]);
     expect(s.body.view.review.myDraft).toEqual({ items: SC(17, null, null), comment: '쓰다 만 의견' });
     expect(s.body.view.review.scores).toEqual([]);
-    for (const uid of ['head', 'master', 'ceo']) {
+    for (const uid of ['head', 'master']) {
       const v = (await get(uid, 'm1')).body.view;
       expect(v.review.myDraft).toBeNull();
       expect(JSON.stringify(v)).not.toContain('쓰다 만 의견');
@@ -626,8 +626,8 @@ describe('열람 범위 — 평가 점수는 볼 수 있는 사람에게만 내�
     expect(row.review.totals).toEqual([{ label: '팀장', total: 82 }, { label: '실장', total: 86 }]);
   });
 
-  it('HR 마스터·최고관리자는 전부 보되 바꿀 수는 없다', async () => {
-    for (const uid of ['master', 'ceo', 'viewer']) {
+  it('HR 마스터는 전부 보되 바꿀 수는 없다', async () => {
+    for (const uid of ['master']) {
       const v = (await get(uid, 'm1')).body.view;
       expect(v.review.scores.map(s => s.total)).toEqual([82, 86]);
       expect(v.review.can).toEqual({ edit: false, submit: false, withdraw: false, score: false, return: false, reopenScore: false });
@@ -636,11 +636,13 @@ describe('열람 범위 — 평가 점수는 볼 수 있는 사람에게만 내�
     }
   });
 
-  it('그 밖의 사람(HR 관리자·다른 팀·임원·같은 팀 팀원)은 열어 볼 수 없다', async () => {
-    for (const uid of ['admin', 'other', 'hrLead', 'exec', 'm2']) {
+  it('그 밖의 사람(HR 관리자·다른 팀·임원·같은 팀 팀원·최고관리자)은 열어 볼 수 없다', async () => {
+    // 최고관리자와 조회 권한 계정도 여기에 든다(2026-12-29 — 전체 열람은 HR 마스터만)
+    for (const uid of ['admin', 'other', 'hrLead', 'exec', 'm2', 'ceo', 'viewer']) {
       const res = await get(uid, 'm1');
       expect(res.status).toBe(403);
       expect(JSON.stringify(res.body)).not.toContain(LEAD_COMMENT);
+      expect(JSON.stringify(res.body)).not.toContain(HEAD_COMMENT);
       expect((await op(uid, 'list')).body).toMatchObject({ scope: 'NONE', rows: [] });
     }
   });
@@ -684,7 +686,7 @@ describe('열람 범위 — 작성 중인 내용', () => {
   it('작성 중·반려 상태의 실적 내용은 본인만 본다', async () => {
     await confirmPlan('m1');
     await save('m1', [entry('t1', '아직-쓰는-중인-실적', 18)]);
-    for (const uid of ['lead', 'head', 'master', 'ceo']) {
+    for (const uid of ['lead', 'head', 'master']) {
       const res = await get(uid, 'm1');
       expect(res.body.view.review).toMatchObject({ status: 'DRAFT', contentHidden: true, entries: [], selfTotal: null });
       expect(JSON.stringify(res.body)).not.toContain('아직-쓰는-중인-실적');

@@ -45,6 +45,7 @@ import {
 import type { UserRole } from '@/types';
 import { filterMyActionableGoals, type EffectiveEvalRole } from '@/lib/approval-filters';
 import { getSimplePlanSummary } from '@/lib/simple-eval-client';
+import { canViewAllSimpleEval } from '@/lib/simple-eval';
 
 // 사이드바 배지용 ISO 주차 (tasks 페이지와 동일 규칙)
 function sidebarISOWeek(date: Date) {
@@ -75,8 +76,10 @@ interface NavItem {
    * 표준 조직도 함께 맡은 겸직자에게는 그대로 보인다 (lib/simple-eval.ts hidesStandardLeadMenus)
    */
   hideForSimpleEvalLead?: boolean;
-  /** 간편평가 메뉴 — 대상자, 간편평가 범위 조직의 책임자, (지정 조직이 있을 때) HR 마스터·최고관리자에게만 */
+  /** 간편평가 메뉴(업무목표계획서) — 대상자와 간편평가 범위 조직의 책임자에게만. HR 마스터의 전체 조회는 '간편평가조직'이다 */
   simpleEvalMenu?: boolean;
+  /** 간편평가조직 메뉴 — 전체 열람 자격(HR 마스터 — lib/simple-eval.ts canViewAllSimpleEval)이 있고, 간편평가로 지정된 조직이 있을 때만 */
+  simpleEvalOverviewMenu?: boolean;
   exact?: boolean;
   group?: string;
 }
@@ -283,6 +286,15 @@ const navItems: NavItem[] = [
     href: '/mentoring/all',
     icon: <MessageSquareHeart className="h-5 w-5" />,
     requireHrAdmin: true,
+    group: 'HR 이력',
+  },
+  {
+    // 간편평가 조직의 업무목표계획서·연말 실적·평가 진행 전체 조회 — HR 마스터만 (2026-12-29 개발자 결정).
+    // 종전에는 '업무목표계획서' 메뉴가 HR 마스터·최고관리자에게도 보였다. 서버도 HR 마스터에게만 전체를 내려준다
+    label: '간편평가조직',
+    href: '/admin/simple-eval',
+    icon: <ClipboardCheck className="h-5 w-5" />,
+    simpleEvalOverviewMenu: true,
     group: 'HR 이력',
   },
 
@@ -591,11 +603,10 @@ export default function Sidebar() {
     // 간편평가 대상자(표준 조직을 맡고 있지 않은 사람)에게는 책임자용 표준 메뉴도 감춘다.
     // 승인 대기함은 처리할 건이 남아 있으면 계속 보인다(간편평가 지정 전에 올라온 결재가 묻히지 않게).
     if (item.hideForSimpleEvalLead && simpleEval.hideLeadMenus && !(item.href === '/approvals' && approvalsCount > 0)) return false;
-    // 업무목표계획서 — 대상자, 범위 안 조직의 책임자, (지정 조직이 있을 때) HR 마스터·최고관리자
-    if (item.simpleEvalMenu) {
-      return simpleEval.isTarget || simpleEval.leadsScope
-        || (simpleEval.anyOrg && (!!userProfile?.isHrMaster || userProfile?.role === 'CEO'));
-    }
+    // 업무목표계획서 — 대상자와 범위 안 조직의 책임자(본인이 쓰거나 승인·평가하는 사람)
+    if (item.simpleEvalMenu) return simpleEval.isTarget || simpleEval.leadsScope;
+    // 간편평가조직 — 전체 열람 자격이 있는 사람(HR 마스터)에게, 간편평가로 지정된 조직이 있을 때만
+    if (item.simpleEvalOverviewMenu) return simpleEval.anyOrg && canViewAllSimpleEval(userProfile);
     // 역할·HR·평가권한 제한이 모두 없으면 전체 표시
     if (!item.roles && !item.requireHrAdmin && !item.requireHrMaster && !item.evalRoles && !item.showIfLeadsEvalUnit) return true;
     // 역할 조건: roles 배열이 있을 때만 체크

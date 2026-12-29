@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic';
 /**
  * 간편평가 업무목표계획서·연말 실적 평가 — 읽기·쓰기 모두 이 서버 경로에서만 한다. (2026-12-28, 연말 실적·평가 2026-12-29)
  *
- * 왜 서버에서만: 계획서는 본인·승인 단계의 책임자·HR 마스터·최고관리자만 봐야 하고, 연말에는 같은 문서에
+ * 왜 서버에서만: 계획서는 본인·승인 단계의 책임자·HR 마스터만 봐야 하고, 연말에는 같은 문서에
  *   팀장·실장의 점수(본인에게 보이지 않음, 실장 점수는 팀장에게 보이지 않음)가 붙는다. 보는 사람에 따라
  *   내려줄 칸이 달라 보안 규칙만으로는 가릴 수 없으므로, 컬렉션(simpleEvalSheets)은 규칙에 열어 두지 않고
  *   (규칙에 없는 컬렉션은 화면에서 읽고 쓸 수 없다) 서버가 요청자를 확인한 뒤 필요한 칸만 내려준다.
@@ -12,8 +12,8 @@ export const dynamic = 'force-dynamic';
  * body: { op, year?, ... }
  *   읽기
  *     mine      { year }                 내 계획서·실적 내역과 승인(·평가) 단계
- *     get       { userId, year }         다른 사람의 계획서·실적 내역 — 승인(·평가) 단계의 책임자, HR 마스터, 최고관리자
- *     list      { year }                 승인·평가 목록 — 책임자는 본인이 단계에 든 대상자, HR 마스터·최고관리자는 전체
+ *     get       { userId, year }         다른 사람의 계획서·실적 내역 — 승인(·평가) 단계의 책임자, HR 마스터
+ *     list      { year }                 승인·평가 목록 — 책임자는 본인이 단계에 든 대상자, HR 마스터는 전체
  *     summary   { year }                 메뉴 배지·대시보드용 — 내 상태, 내 승인·평가 대기 건수
  *     lockInfo  { orgId }                조직 관리용 — 그 조직 범위에서 올해 승인 요청·확정된 계획서 수(HR·최고관리자)
  *   쓰기(활성 연도이면서 확정되지 않은 연도만)
@@ -34,6 +34,8 @@ export const dynamic = 'force-dynamic';
  * 응답: { ok: true, ... } 또는 { error: '사유' }(4xx)
  *
  * 대상자·승인(·평가) 단계·검증 기준·점수 열람 범위는 lib/simple-eval.ts 한곳의 판정을 쓴다(화면과 같은 기준).
+ * 전체 열람은 HR 마스터만이다(2026-12-29 개발자 결정 — 종전에는 최고관리자도 포함). 최고관리자·임원·HR 관리자는
+ *   승인(·평가) 단계의 책임자일 때만 그 자격으로 본다(lib/simple-eval.ts canViewAllSimpleEval).
  * 작성 중·반려 상태의 내용은 본인만 본다 — 다른 사람에게는 상태만 내려준다.
  * 평가 점수·평가 의견·평가 진행 상황은 본인에게 내려주지 않는다. 윗단계의 평가는 아랫단계 평가자에게 내려주지 않는다.
  * 휴직자·하반기 입사자(lib/eval-exclusion.ts — 표준 평가와 같은 기준)는 연말 실적·평가에서 빠진다.
@@ -51,7 +53,7 @@ import {
   simpleEvalSectionWeights, parseSectionWeights, sanitizeSimplePlanItems, validateSimplePlan,
   sanitizeSimpleReviewEntries, validateSimpleReview, sanitizeSimpleScores, validateSimpleScores,
   alignSimpleReviewEntries, alignSimpleScores, simpleSelfTotal, simpleScoreTotal,
-  simpleReviewStepStates, visibleSimpleScores,
+  simpleReviewStepStates, visibleSimpleScores, canViewAllSimpleEval,
   SIMPLE_PLAN_LIMITS, SIMPLE_REVIEW_LIMITS,
   type SimpleOrg, type SimplePerson, type SimpleEvalStep, type SectionWeights,
 } from '@/lib/simple-eval';
@@ -215,7 +217,7 @@ interface ViewCtx {
   names: Map<string, string>;
   viewerUid: string;
   writable: boolean;
-  /** 전체 열람자(HR 마스터·최고관리자)인가 — 평가 점수 열람 판정에 쓴다 */
+  /** 전체 열람자(HR 마스터)인가 — 평가 점수 열람 판정에 쓴다 */
   allAccess: boolean;
   year: number;
   /** 평가기간 시작일(없으면 제한 없음) */
@@ -402,8 +404,8 @@ export async function POST(req: NextRequest) {
     if (!Number.isInteger(year) || year < 2000 || year > 2100) return fail(400, '연도가 올바르지 않습니다.');
     const writable = year === activeYear && !lockedYears.includes(year);
 
-    // 전체 열람: HR 마스터·최고관리자(읽기만). HR 관리자(마스터 아님)는 본인 역할 범위로만 본다.
-    const allAccess = meData.isHrMaster === true || meData.role === 'CEO';
+    // 전체 열람: HR 마스터만(읽기만). 최고관리자·HR 관리자(마스터 아님)는 승인(·평가) 단계의 책임자일 때만 그 범위로 본다.
+    const allAccess = canViewAllSimpleEval(meData);
     const orgs = await loadOrgs(db);
     const sheetRef = (userId: string) => db.collection(COL).doc(`${userId}_${year}`);
     const ctxFor = async (owner: Person): Promise<ViewCtx> => {

@@ -209,6 +209,16 @@ export function leadsSimpleEvalOrg(uid: string | null | undefined, orgs: SimpleO
   return orgs.some(o => !o.archivedAt && o.leaderId === uid && isSimpleEvalOrg(o.id, orgs));
 }
 
+/**
+ * 간편평가 전체 열람 자격 — 대상자 전원의 계획서·실적 내역·평가를 열람만 하는 사람. **HR 마스터만**이다. (2026-12-29 개발자 결정)
+ * 종전에는 최고관리자도 포함했다. 이제 최고관리자(조회 권한 계정 포함)·임원·HR 관리자(마스터 아님)는 해당하지 않으며,
+ * 승인(·평가) 단계의 책임자일 때만 그 자격으로 본다.
+ * 서버(api/simple-eval/plan — 전체 자료를 내려줄지), 화면('간편평가조직' 진입 — SimplePlanScreen), 메뉴(Sidebar)가 모두 이 판정을 쓴다.
+ */
+export function canViewAllSimpleEval(u: { isHrMaster?: unknown } | null | undefined): boolean {
+  return u?.isHrMaster === true;
+}
+
 /** uid 가 간편평가 범위 밖(표준 평가) 조직의 책임자인가 — 표준 결재·평가 메뉴를 남길지 판단 */
 export function leadsStandardOrg(uid: string | null | undefined, orgs: SimpleOrg[]): boolean {
   if (!uid) return false;
@@ -453,7 +463,7 @@ export function simpleReviewStepStates(
 /**
  * 보는 사람이 볼 수 있는 평가(제출된 것) — 평가 점수의 열람 범위는 여기 한곳에서 판정한다.
  *  · 본인: 없음 — 점수·평가 의견은 본인에게 보이지 않는다(전체 열람 권한이 있어도 자기 것은 보지 못한다)
- *  · 전체 열람자(HR 마스터·최고관리자): 전부
+ *  · 전체 열람자(HR 마스터 — canViewAllSimpleEval): 전부
  *  · 평가 단계의 책임자: 자기 단계와 그 아래 단계의 평가, 그리고 자기가 제출한 평가. 윗단계의 평가는 보지 못한다
  *  · 그 밖: 없음
  */

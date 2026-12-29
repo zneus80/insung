@@ -181,7 +181,7 @@ describe('승인 요청', () => {
 describe('열람 범위', () => {
   it('작성 중인 내용은 본인만 본다', async () => {
     await call('m1', { op: 'save', year: YEAR, items: GOOD });
-    for (const uid of ['lead', 'head', 'master', 'ceo', 'viewer']) {
+    for (const uid of ['lead', 'head', 'master']) {
       const r = await get(uid, 'm1');
       expect(r.status).toBe(200);
       expect(r.body.view.contentHidden).toBe(true);
@@ -191,20 +191,40 @@ describe('열람 범위', () => {
     expect((await mine('m1')).body.view.sheet.items).toHaveLength(3);
   });
 
-  it('요청된 계획서는 승인 단계의 책임자와 HR 마스터·최고관리자만 본다', async () => {
+  it('요청된 계획서는 승인 단계의 책임자와 HR 마스터만 본다', async () => {
     await submit('m1');
-    for (const uid of ['lead', 'head', 'master', 'ceo', 'viewer']) {
+    for (const uid of ['lead', 'head', 'master']) {
       const r = await get(uid, 'm1');
       expect(r.status).toBe(200);
       expect(r.body.view.sheet.items).toHaveLength(3);
     }
-    // 같은 팀 동료, 다른 팀 팀장·팀원, HR 관리자(마스터 아님), 지정 조직 위의 임원은 볼 수 없다
-    for (const uid of ['m2', 'other', 'hrLead', 'admin', 'exec']) {
-      expect((await get(uid, 'm1')).status).toBe(403);
+    // 같은 팀 동료, 다른 팀 팀장·팀원, HR 관리자(마스터 아님), 지정 조직 위의 임원은 볼 수 없다.
+    // 최고관리자와 조회 권한 계정도 볼 수 없다(2026-12-29 — 전체 열람은 HR 마스터만)
+    for (const uid of ['m2', 'other', 'hrLead', 'admin', 'exec', 'ceo', 'viewer']) {
+      const r = await get(uid, 'm1');
+      expect(r.status).toBe(403);
+      expect(JSON.stringify(r.body)).not.toContain('항목 t1');
     }
   });
 
-  it('팀장의 계획서는 실장만, 실장의 계획서는 HR 마스터·최고관리자만 본다(팀장·팀원은 못 본다)', async () => {
+  it('최고관리자도 승인 단계의 책임자이면 그 자격으로만 본다(전체 열람은 아니다)', async () => {
+    // 비서팀 책임자를 대표로 바꾼다 — 팀원의 첫 승인 단계가 대표다(실장의 계획서는 그 단계에 들지 않는다)
+    seed('organizations', 'secTeam', { name: '비서팀', type: 'TEAM', parentId: 'sec', leaderId: 'ceo' });
+    await submit('m1');
+    await submit('head');
+    const r = await get('ceo', 'm1');
+    expect(r.status).toBe(200);
+    expect(r.body.view.sheet.items).toHaveLength(3);
+    expect((await get('ceo', 'head')).status).toBe(403);
+    const list = (await call('ceo', { op: 'list', year: YEAR })).body;
+    expect(list.scope).toBe('LED');
+    expect(list.rows.map(x => x.userId).sort()).toEqual(['lead', 'm1', 'm2']);
+    // 책임자가 아닌 조회 권한 계정은 그대로 볼 수 없다
+    expect((await get('viewer', 'm1')).status).toBe(403);
+    expect((await call('viewer', { op: 'list', year: YEAR })).body).toMatchObject({ scope: 'NONE', rows: [] });
+  });
+
+  it('팀장의 계획서는 실장만, 실장의 계획서는 HR 마스터만 본다(팀장·팀원·최고관리자는 못 본다)', async () => {
     await submit('lead');
     await submit('head');
     expect((await get('head', 'lead')).status).toBe(200);
@@ -212,11 +232,15 @@ describe('열람 범위', () => {
     expect((await get('lead', 'head')).status).toBe(403);
     expect((await get('m1', 'head')).status).toBe(403);
     expect((await get('master', 'head')).status).toBe(200);
+    for (const uid of ['ceo', 'viewer']) {
+      expect((await get(uid, 'head')).status).toBe(403);
+      expect((await get(uid, 'lead')).status).toBe(403);
+    }
   });
 
   it('조회만 하는 사람에게는 승인 버튼이 없다', async () => {
     await submit('m1');
-    for (const uid of ['master', 'ceo', 'viewer', 'head']) {
+    for (const uid of ['master', 'head']) {
       expect((await get(uid, 'm1')).body.view.can).toEqual({ edit: false, withdraw: false, reopen: false, decide: false });
     }
     expect((await get('lead', 'm1')).body.view.can.decide).toBe(true);
@@ -384,7 +408,7 @@ describe('구분별 가중치', () => {
 });
 
 describe('목록·요약', () => {
-  it('책임자는 본인이 승인 단계에 든 사람만, HR 마스터·최고관리자는 전체', async () => {
+  it('책임자는 본인이 승인 단계에 든 사람만, HR 마스터는 전체 — 최고관리자는 목록을 받지 못한다', async () => {
     await submit('m1');
     const ids = async uid => {
       const b = (await call(uid, { op: 'list', year: YEAR })).body;
@@ -393,8 +417,7 @@ describe('목록·요약', () => {
     expect(await ids('lead')).toEqual(['LED', ['m1', 'm2']]);
     expect(await ids('head')).toEqual(['LED', ['lead', 'm1', 'm2']]);
     expect(await ids('master')).toEqual(['ALL', ['head', 'lead', 'm1', 'm2']]);
-    expect(await ids('ceo')).toEqual(['ALL', ['head', 'lead', 'm1', 'm2']]);
-    for (const uid of ['m1', 'other', 'hrLead', 'admin', 'exec']) expect(await ids(uid)).toEqual(['NONE', []]);
+    for (const uid of ['m1', 'other', 'hrLead', 'admin', 'exec', 'ceo', 'viewer']) expect(await ids(uid)).toEqual(['NONE', []]);
   });
 
   it('목록에는 상태와 내 승인 차례가 표시된다(계획서 내용은 없다)', async () => {
