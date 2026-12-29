@@ -2252,6 +2252,21 @@ export async function getAttendancesByYear(year: number): Promise<Attendance[]> 
   });
 }
 
+/**
+ * 한 사람의 그 해 근태현황 한 건(없으면 null).
+ * 간편평가 평가 화면처럼 한 사람 것만 볼 때 쓴다 — 그 해 전체 목록을 내려받지 않는다.
+ */
+export async function getAttendance(userId: string, year: number): Promise<Attendance | null> {
+  const snap = await getDoc(doc(db, COLLECTIONS.ATTENDANCES, attendanceDocId(userId, year)));
+  if (!snap.exists()) return null;
+  const data = snap.data();
+  return {
+    ...data,
+    id: snap.id,
+    updatedAt: fromTimestamp(data.updatedAt) ?? new Date(),
+  } as Attendance;
+}
+
 /** 근태현황 저장(연도별 1건, 덮어쓰기) */
 export async function upsertAttendance(
   userId: string, year: number,

@@ -29,11 +29,12 @@ import SimplePlanTable, { newSimplePlanItem } from '@/components/simple-eval/Sim
 import SimpleResultTable from '@/components/simple-eval/SimpleResultTable';
 import SimplePlanSteps, { SimpleReviewSteps } from '@/components/simple-eval/SimplePlanSteps';
 import { SimplePlanPrintPortal } from '@/components/simple-eval/SimplePlanPrint';
-import MentoringFormModal from '@/components/evaluation/MentoringFormModal';
+import SimpleMentoringCard, { type SimpleMentoringLoad } from '@/components/simple-eval/SimpleMentoringCard';
+import SimpleAttendanceBar, { type SimpleAttendanceLoad } from '@/components/simple-eval/SimpleAttendanceBar';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import { cn } from '@/lib/utils';
-import { getMentoringForm } from '@/lib/firestore';
+import { getAttendance, getMentoringForm } from '@/lib/firestore';
 import {
   SIMPLE_PLAN_LIMITS, SIMPLE_PLAN_SECTIONS, SIMPLE_PLAN_STATUS_LABEL, SIMPLE_REVIEW_LIMITS,
   validateSimplePlan, validateSimpleReview, validateSimpleScores, simpleSelfTotal,
@@ -47,7 +48,7 @@ import {
   type SimplePlanView, type SimplePlanRow, type SimplePlanError, type SimplePlanListResult,
 } from '@/lib/simple-eval-client';
 import type {
-  MentoringForm, SimplePlanItem, SimplePlanStatus, SimpleReviewEntry, SimpleReviewStatus, SimpleScoreItem,
+  Attendance, MentoringForm, SimplePlanItem, SimplePlanStatus, SimpleReviewEntry, SimpleReviewStatus, SimpleScoreItem,
 } from '@/types';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -1071,20 +1072,39 @@ function ReviewPanel({ view, year, userId, busy, run, onPrint }: {
   const [returnOpen, setReturnOpen] = useState(false);
   const [reason, setReason] = useState('');
   const [form, setForm] = useState<MentoringForm | null>(null);
+  const [formLoad, setFormLoad] = useState<SimpleMentoringLoad>('loading');
+  const [attendance, setAttendance] = useState<Attendance | null>(null);
+  const [attendanceLoad, setAttendanceLoad] = useState<SimpleAttendanceLoad>('loading');
 
   const submitted = rv.status === 'SUBMITTED' || rv.status === 'DONE';
   const myStep = rv.steps.find(s => s.state === 'current');
   const mentoringReady = rv.mentoring === 'SUBMITTED';
+  // 평가 참고 자료(육성면담서·근태현황)는 연말 실적·평가를 진행하는 사람에게만 보여 준다
+  const showsReference = rv.planApproved && !rv.excluded;
 
   // 육성면담서 — 표준 평가와 같은 경로(api/evaluation/forms)로 읽는다. 볼 권한이 없으면 아무것도 오지 않는다.
   useEffect(() => {
     if (!mentoringReady) return;
     let alive = true;
     getMentoringForm(userId, year)
-      .then(f => { if (alive && f?.status === 'SUBMITTED') setForm(f); })
-      .catch(() => { /* 보기 버튼만 숨긴다 */ });
+      .then(f => {
+        if (!alive) return;
+        if (f?.status === 'SUBMITTED') { setForm(f); setFormLoad('ready'); }
+        else setFormLoad('none');
+      })
+      .catch(() => { if (alive) setFormLoad('error'); });
     return () => { alive = false; };
   }, [userId, year, mentoringReady]);
+
+  // 근태현황 — 표준 평가 화면과 같은 자료(HR 이 넣은 그 해 지각·결근 횟수). 이 사람 것 한 건만 읽는다.
+  useEffect(() => {
+    if (!showsReference) return;
+    let alive = true;
+    getAttendance(userId, year)
+      .then(a => { if (alive) { setAttendance(a); setAttendanceLoad('ready'); } })
+      .catch(() => { if (alive) setAttendanceLoad('error'); });
+    return () => { alive = false; };
+  }, [userId, year, showsReference]);
 
   function handleScoreSubmit() {
     const found = validateSimpleScores(mine, items);
@@ -1125,20 +1145,14 @@ function ReviewPanel({ view, year, userId, busy, run, onPrint }: {
   }
 
   const comments = rv.scores.filter(s => s.comment.trim());
+  const canPrint = submitted && items.length > 0;
+  const hasActions = canPrint || rv.can.reopenScore || rv.can.return || rv.can.score;
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600">
-          <FileText className="h-4 w-4 text-gray-400" />
-          <span>육성면담서</span>
-          {mentoringReady
-            ? <span className="rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-700">제출 완료</span>
-            : <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-600">{rv.mentoring === 'DRAFT' ? '작성 중' : '미제출'}</span>}
-          {form && <MentoringFormModal form={form} memberName={view.owner.name} />}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {submitted && items.length > 0 && (
+      {hasActions && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {canPrint && (
             <Button variant="outline" onClick={onPrint} disabled={!!busy}><Printer /> 인쇄</Button>
           )}
           {rv.can.reopenScore && (
@@ -1158,20 +1172,16 @@ function ReviewPanel({ view, year, userId, busy, run, onPrint }: {
             </>
           )}
         </div>
-      </div>
+      )}
 
       {rv.can.score && (
         <Notice tone="info" icon={<Info className="h-4 w-4" />}>
           <p className="font-medium">평가할 차례입니다.</p>
           <p>
-            실적 내용을 보고 항목마다 점수를 넣어 주세요. 점수는 그 항목의 만점(가중치) 안에서 적고, 합계가 100점 만점 총점입니다.
+            {mentoringReady ? '아래 육성면담서·근태현황과 실적 내용을 확인한 뒤' : '아래 근태현황과 실적 내용을 확인한 뒤'} 항목마다 점수를 넣어 주세요.
+            점수는 그 항목의 만점(가중치) 안에서 적고, 합계가 100점 만점 총점입니다.
             점수와 의견은 {view.owner.name}님에게 보이지 않습니다.
           </p>
-        </Notice>
-      )}
-      {rv.can.score && !mentoringReady && (
-        <Notice tone="warn" icon={<AlertTriangle className="h-4 w-4" />}>
-          <p>육성면담서가 아직 제출되지 않았습니다. 점수 임시저장은 되지만, 평가 제출은 육성면담서가 제출된 뒤에 할 수 있습니다.</p>
         </Notice>
       )}
       {rv.status === 'SUBMITTED' && !rv.can.score && (
@@ -1193,6 +1203,16 @@ function ReviewPanel({ view, year, userId, busy, run, onPrint }: {
           <p className="whitespace-pre-wrap">{rv.returned.reason}</p>
         </Notice>
       )}
+
+      {/* 평가 참고 자료 — 점수표 위에 둔다: 육성면담서(내 평가 차례이면 펼쳐 둔다) · 근태현황(표준 평가 화면과 같은 순서) */}
+      <SimpleMentoringCard
+        ownerName={view.owner.name}
+        state={rv.mentoring}
+        form={form}
+        load={formLoad}
+        myTurn={rv.can.score}
+      />
+      <SimpleAttendanceBar year={year} attendance={attendance} load={attendanceLoad} />
 
       {rv.contentHidden ? (
         <div className="rounded-xl border bg-white px-6 py-12 text-center text-sm text-gray-400">

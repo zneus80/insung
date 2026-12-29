@@ -41,16 +41,22 @@ function Val({ text }: { text?: string }) {
     : <p className="text-sm text-gray-300">—</p>;
 }
 
-export default function MentoringPerfBody({ form }: { form: MentoringForm | null }) {
+export default function MentoringPerfBody({ form, layout = 'stack' }: {
+  form: MentoringForm | null;
+  /**
+   * 'stack'(기본): 세 영역을 위아래로 쌓는다 — 기존 화면은 모두 이 모양이다.
+   * 'columns': 넓은 화면에서 직무 정보를 왼쪽, 경력개발·종합의견을 오른쪽에 나란히 둔다(간편평가 평가 화면 — 점수표 위에 펼쳐 두므로 높이를 줄인다).
+   */
+  layout?: 'stack' | 'columns';
+}) {
   if (!form) {
     return <p className="text-sm text-gray-400 px-1 py-4">제출된 육성면담서가 없습니다.</p>;
   }
   const certs = (form.certifications ?? '').split('\n').filter(Boolean);
   const hasJobRequest = form.jobRequest && form.jobRequest !== 'SATISFIED';
 
-  return (
-    <div className="space-y-4">
-      {/* 직무 정보 */}
+  /* 직무 정보 */
+  const jobInfo = (
       <Section title="직무 정보" color="violet">
         <Block label="직책"><Val text={form.currentPosition} /></Block>
         <Block label="보유 자격증">
@@ -67,10 +73,12 @@ export default function MentoringPerfBody({ form }: { form: MentoringForm | null
         </Block>
         <Block label="주요 담당업무"><Val text={form.mainDuties} /></Block>
       </Section>
+  );
 
-      {/* (v0.9.2) 당해년도 업무실적은 '자기평가'(SelfEvalBody)로 분리 */}
+  /* (v0.9.2) 당해년도 업무실적은 '자기평가'(SelfEvalBody)로 분리 */
 
-      {/* 경력개발 / 직무 요청사항 */}
+  /* 경력개발 / 직무 요청사항 */
+  const career = (
       <Section title="경력개발 및 직무 요청" color="gray">
         <Block label="경력개발 방향"><Val text={form.careerPlan} /></Block>
         {hasJobRequest && (
@@ -88,13 +96,34 @@ export default function MentoringPerfBody({ form }: { form: MentoringForm | null
           </Block>
         )}
       </Section>
+  );
 
-      {/* 종합의견 */}
+  /* 종합의견 */
+  const opinion = (
       <Section title="본인 종합의견" color="gray">
         {form.selfOpinion?.trim()
           ? <p className="text-sm text-gray-700 whitespace-pre-wrap leading-relaxed">{form.selfOpinion}</p>
           : <p className="text-sm text-gray-300">미작성</p>}
       </Section>
+  );
+
+  if (layout === 'columns') {
+    return (
+      <div className="grid items-start gap-4 break-words lg:grid-cols-2">
+        <div className="min-w-0">{jobInfo}</div>
+        <div className="min-w-0 space-y-4">
+          {career}
+          {opinion}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {jobInfo}
+      {career}
+      {opinion}
     </div>
   );
 }
