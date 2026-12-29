@@ -39,7 +39,7 @@ import {
   validateSimplePlan, validateSimpleReview, validateSimpleScores, simpleSelfTotal,
 } from '@/lib/simple-eval';
 import {
-  getMySimplePlan, getSimplePlanOf, listSimplePlans,
+  getMySimplePlan, getSimplePlanOf, listSimplePlans, getSimplePlanSummary,
   saveSimplePlan, submitSimplePlan, withdrawSimplePlan, reopenSimplePlan,
   approveSimplePlan, rejectSimplePlan,
   saveSimpleReview, submitSimpleReview, withdrawSimpleReview,
@@ -130,6 +130,24 @@ export default function SimplePlanPage() {
   const params = useSearchParams();
   const router = useRouter();
 
+  // '승인·평가' 탭의 건수 — 메뉴 배지와 같은 수(내 승인 차례인 계획서 + 지금 평가할 수 있는 실적 내역)를 같은 때에 센다.
+  // 화면에서 승인·반려·평가하면 다시 센다. 책임자가 아니면 세지 않는다.
+  const leadsScope = !!userProfile && simpleEval.ready && simpleEval.leadsScope;
+  const [pendingCount, setPendingCount] = useState(0);
+  useEffect(() => {
+    if (!leadsScope) return;
+    let alive = true;
+    const refresh = () => {
+      getSimplePlanSummary(activeYear)
+        .then(s => { if (alive) setPendingCount(s.pendingMine + (s.pendingScoreMine ?? 0)); })
+        .catch(() => { /* 표시만 비워 둔다 */ });
+    };
+    refresh();
+    window.addEventListener('simple-plan-changed', refresh);
+    return () => { alive = false; window.removeEventListener('simple-plan-changed', refresh); };
+  }, [leadsScope, activeYear]);
+  const listBadge = leadsScope ? pendingCount : 0;
+
   if (!userProfile || !simpleEval.ready) {
     return (
       <div className="flex h-full flex-col">
@@ -182,11 +200,20 @@ export default function SimplePlanPage() {
               key={t.id}
               onClick={() => router.push(t.href)}
               className={cn(
-                'mr-6 -mb-px border-b-2 py-3 text-sm font-medium transition-colors',
+                'mr-6 -mb-px inline-flex items-center gap-1.5 border-b-2 py-3 text-sm font-medium transition-colors',
                 tab === t.id ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:text-gray-700',
               )}
             >
               {t.label}
+              {t.id === 'list' && listBadge > 0 && (
+                <span
+                  className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-500 px-1.5 text-[10px] font-bold text-white"
+                  title="승인·평가할 건"
+                  aria-label={`승인·평가할 건 ${listBadge}건`}
+                >
+                  {listBadge > 99 ? '99+' : listBadge}
+                </span>
+              )}
             </button>
           ))}
         </div>

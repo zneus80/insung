@@ -85,7 +85,8 @@ export default function SimpleResultTable({ items, weights, entries, editable = 
   const totalWeight = items.reduce((s, i) => s + i.weight, 0);
   // 입력 칸은 숫자와 '/만점'이 함께 들어가 조금 넓다
   const selfW = editable ? 'w-[104px]' : resultCols === 1 ? 'w-[84px]' : 'w-[68px]';
-  const minWidth = 820 + (editable ? 36 : 0) + scores.length * 68 + (myScore ? 104 : 0);
+  // 가장 넓은 경우(본인 + 팀장 + 내 입력 칸)도 1280px 창에서 옆으로 밀리지 않게 잡는다 — 그보다 좁으면 표 안에서 좌우로 넘긴다
+  const minWidth = 780 + (editable ? 36 : 0) + scores.length * 68 + (myScore ? 104 : 0);
 
   if (items.length === 0) {
     return (

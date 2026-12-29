@@ -705,7 +705,7 @@ export default function Sidebar() {
                     </span>
                   )}
                   {item.href === '/simple-plan' && simplePlanBadge > 0 && (
-                    <span className="rounded-full bg-red-500 text-white text-[10px] font-bold min-w-[18px] h-[18px] inline-flex items-center justify-center px-1.5" title="승인할 계획서">
+                    <span className="rounded-full bg-red-500 text-white text-[10px] font-bold min-w-[18px] h-[18px] inline-flex items-center justify-center px-1.5" title="승인·평가할 건">
                       {simplePlanBadge > 99 ? '99+' : simplePlanBadge}
                     </span>
                   )}
