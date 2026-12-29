@@ -35,7 +35,7 @@ import OrgStatusModal from '@/components/dashboard/OrgStatusModal';
 import WeeklyReportModal from '@/components/dashboard/WeeklyReportModal';
 import { cn } from '@/lib/utils';
 import { filterMyActionableGoals } from '@/lib/approval-filters';
-import { getSimplePlanSummary } from '@/lib/simple-eval-client';
+import { getSimplePlanSummary, type SimplePlanSummary } from '@/lib/simple-eval-client';
 import type { Goal, OneOnOne, Mileage, User, AnnualGoal, Organization, Announcement } from '@/types';
 
 export default function DashboardPage() {
@@ -57,6 +57,13 @@ const SIMPLE_PLAN_STATUS_TEXT: Record<string, { value: string; sub: string }> = 
   APPROVED: { value: '확정', sub: '승인이 끝났습니다' },
   REJECTED: { value: '반려', sub: '고친 뒤 다시 요청해 주세요' },
 };
+// 간편평가 대상자의 연말 세부 실적 내역 상태 표시 — 평가 진행 상황은 본인에게 내려오지 않는다('제출 완료'까지만)
+const SIMPLE_RESULT_STATUS_TEXT: Record<string, { value: string; sub: string }> = {
+  NONE: { value: '작성 전', sub: '실적 내역을 작성해 주세요' },
+  DRAFT: { value: '작성 중', sub: '제출 전입니다' },
+  SUBMITTED: { value: '제출 완료', sub: '제출했습니다' },
+  RETURNED: { value: '반려', sub: '고친 뒤 다시 제출해 주세요' },
+};
 
 function MemberDashboard() {
   const { userProfile, simpleEval } = useAuth();
@@ -65,16 +72,29 @@ function MemberDashboard() {
   // 간편평가(lib/simple-eval.ts) — 대상자는 핵심목표를 쓰지 않으므로 목표 요약 대신 업무목표계획서 상태를 보여 준다
   const isSimpleTarget = simpleEval.isTarget;
   const leadsSimpleScope = simpleEval.leadsScope;
-  const [simplePlan, setSimplePlan] = useState<{ myStatus: string | null; pendingMine: number } | null>(null);
+  const [simplePlan, setSimplePlan] = useState<SimplePlanSummary | null>(null);
   useEffect(() => {
     if (!isSimpleTarget) return;
     let alive = true;
     getSimplePlanSummary(year)
-      .then(s => { if (alive) setSimplePlan({ myStatus: s.myStatus, pendingMine: s.pendingMine }); })
+      .then(s => { if (alive) setSimplePlan(s); })
       .catch(() => { /* 카드만 비워 둔다 */ });
     return () => { alive = false; };
   }, [isSimpleTarget, year]);
   const simplePlanText = SIMPLE_PLAN_STATUS_TEXT[simplePlan?.myStatus ?? ''] ?? { value: '-', sub: '업무목표계획서' };
+  // 연말 실적·평가 카드 — 평가기간이 시작됐거나 이미 작성·평가할 것이 있을 때만 보여 준다(연초에는 계획서 카드만)
+  const simpleResultStarted = !!simplePlan?.myReviewStatus && simplePlan.myReviewStatus !== 'NONE';
+  const showSimpleResult = !!simplePlan && (simplePlan.reviewOpen || simpleResultStarted || simplePlan.pendingScoreMine > 0);
+  const simpleResultText = simplePlan?.myReviewExcluded
+    ? { value: '평가 제외', sub: simplePlan.myReviewExcluded }
+    : simplePlan?.myStatus !== 'APPROVED'
+      ? { value: '-', sub: '계획서 확정 뒤 작성합니다' }
+      : (SIMPLE_RESULT_STATUS_TEXT[simplePlan?.myReviewStatus ?? ''] ?? { value: '-', sub: '세부 실적 내역' });
+  // 카드 수(조직현황 포함)에 맞춘 열 수 — 실적 카드가 없을 때는 종전 배치 그대로.
+  // 책임자는 연말에 다섯 장(계획서·실적·승인 대기·평가 대기·조직현황)이라 넓은 화면에서만 한 줄로 놓는다
+  const simpleCols = showSimpleResult
+    ? (leadsSimpleScope ? 'lg:grid-cols-3 xl:grid-cols-5' : 'lg:grid-cols-3')
+    : (leadsSimpleScope ? 'lg:grid-cols-3' : 'lg:grid-cols-2');
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [teamGoals, setTeamGoals] = useState<Goal[]>([]); // 본인 제외 팀 인원 목표
@@ -303,7 +323,7 @@ function MemberDashboard() {
         {/* 요약 카드 — 팀 목표 / 완료된 팀 목표 / 승인대기(팀장) / 조직현황 (한 줄, 폭 꽉 채움) */}
         <div className={`grid grid-cols-2 gap-4 ${
           isSimpleTarget
-            ? (leadsSimpleScope ? 'lg:grid-cols-3' : 'lg:grid-cols-2')
+            ? simpleCols
             : (userProfile?.role === 'TEAM_LEAD' ? 'lg:grid-cols-4' : 'lg:grid-cols-3')
         }`}>
           {isSimpleTarget ? (
@@ -316,12 +336,32 @@ function MemberDashboard() {
                 color="bg-indigo-50"
                 href="/simple-plan"
               />
+              {showSimpleResult && (
+                <SummaryCard
+                  title={`${year}년 세부 실적 내역`}
+                  value={simpleResultText.value}
+                  sub={simpleResultText.sub}
+                  icon={<FileText className="h-5 w-5 text-blue-600" />}
+                  color="bg-blue-50"
+                  href="/simple-plan?tab=result"
+                />
+              )}
               {leadsSimpleScope && (
                 <SummaryCard
                   title="계획서 승인 대기"
                   value={String(simplePlan?.pendingMine ?? 0)}
                   sub="처리 필요"
                   icon={<Clock className="h-5 w-5 text-orange-500" />}
+                  color="bg-orange-50"
+                  href="/simple-plan?tab=list"
+                />
+              )}
+              {leadsSimpleScope && showSimpleResult && (
+                <SummaryCard
+                  title="실적 평가 대기"
+                  value={String(simplePlan?.pendingScoreMine ?? 0)}
+                  sub="평가 필요"
+                  icon={<ClipboardCheck className="h-5 w-5 text-orange-500" />}
                   color="bg-orange-50"
                   href="/simple-plan?tab=list"
                 />

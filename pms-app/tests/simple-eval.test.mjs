@@ -1,5 +1,6 @@
 /**
- * 간편평가 판정(lib/simple-eval.ts) 검증 — 대상자, 승인 단계, 다음 승인자, 가중치·계획서 검증
+ * 간편평가 판정(lib/simple-eval.ts) 검증 — 대상자, 승인 단계, 다음 승인자, 가중치·계획서 검증,
+ *   연말 세부 실적 내역(본인 점수)·평가 점수 검증과 평가 점수 열람 범위
  *
  *  비서실(본부, 간편평가 지정) 아래 비서팀이 있는 모양을 기본으로 한다(2026-12-28 구성안).
  *    팀원 → 팀장 → 실장 / 팀장 → 실장 / 실장 → 없음(제출하면 확정)
@@ -14,6 +15,9 @@ import {
   isSimpleEvalApproverOf, leadsSimpleEvalOrg, leadsStandardOrg, hidesStandardLeadMenus, simpleEvalLeaderLabel,
   parseSectionWeights, simpleEvalSectionWeights, sanitizeSimplePlanItems, validateSimplePlan,
   simplePlanSectionSum, canFlagSimpleEval, orgChainUp, SIMPLE_EVAL_DEFAULT_WEIGHTS, SIMPLE_PLAN_LIMITS,
+  isValidSimpleScore, sanitizeSimpleReviewEntries, sanitizeSimpleScores, alignSimpleReviewEntries, alignSimpleScores,
+  validateSimpleReview, validateSimpleScores, simpleSelfTotal, simpleScoreTotal, simpleReviewStepStates,
+  visibleSimpleScores, SIMPLE_REVIEW_LIMITS,
 } from '../src/lib/simple-eval.ts';
 
 // 회사 ─ 경영지원부문 ─ 비서실(본부·간편평가) ─ 비서팀
@@ -377,5 +381,172 @@ describe('계획서 항목', () => {
     const many = n => Array.from({ length: n }, (_, i) => item(`t${i}`, 'TASK', 1));
     expect(sanitizeSimplePlanItems(many(SIMPLE_PLAN_LIMITS.itemsPerSection))).toHaveLength(SIMPLE_PLAN_LIMITS.itemsPerSection);
     expect(sanitizeSimplePlanItems(many(SIMPLE_PLAN_LIMITS.itemsPerSection + 1))).toBeNull();
+  });
+});
+
+// ───────── 연말 세부 실적 내역·평가 (2026-12-29) ─────────
+// 점수는 항목의 가중치가 만점이다(가중치 20% → 20점 만점). 합계가 100점 만점 총점.
+const PLAN = [
+  { id: 't1', section: 'TASK', title: '환경 개선', weight: 20, detail: '달성목표', schedule: '' },
+  { id: 'g1', section: 'GENERAL', title: '일정 관리', weight: 50, detail: '달성목표', schedule: '' },
+  { id: 'g2', section: 'GENERAL', title: '의전', weight: 30, detail: '달성목표', schedule: '' },
+];
+const entry = (itemId, content, selfScore) => ({ itemId, content, selfScore });
+
+describe('점수 값', () => {
+  it('0 이상 가중치 이하인 정수만 받는다', () => {
+    for (const v of [0, 1, 19, 20]) expect(isValidSimpleScore(v, 20)).toBe(true);
+    for (const v of [-1, 21, 19.5, '20', null, undefined, NaN, Infinity, true]) expect(isValidSimpleScore(v, 20)).toBe(false);
+  });
+});
+
+describe('세부 실적 내역(본인 작성)', () => {
+  it('계획서 항목 순서로 맞추고, 받지 못한 항목은 빈 줄로 채운다', () => {
+    const out = sanitizeSimpleReviewEntries([entry('g2', '의전 실적  ', 28), entry('t1', '  들여쓴 실적', 18)], PLAN);
+    expect(out).toEqual([
+      entry('t1', '  들여쓴 실적', 18), // 줄 앞 들여쓰기는 살리고 끝의 빈칸만 지운다
+      entry('g1', '', null),
+      entry('g2', '의전 실적', 28),
+    ]);
+  });
+
+  it('임시저장은 내용·점수가 비어 있어도 받는다', () => {
+    expect(sanitizeSimpleReviewEntries([], PLAN)).toEqual(PLAN.map(i => entry(i.id, '', null)));
+    expect(sanitizeSimpleReviewEntries([{ itemId: 't1', content: '   ' }], PLAN)[0]).toEqual(entry('t1', '', null));
+  });
+
+  it('모양이 틀리면 통째로 거절한다 — 계획서에 없는 항목, 중복, 범위 밖 점수', () => {
+    const bad = [
+      null, 'x', {},
+      [null], ['x'],
+      [entry('zz', '없는 항목', 1)],
+      [entry('t1', 'a', 1), entry('t1', 'b', 2)],
+      [entry('t1', 'a', 21)],        // 가중치(20)보다 큰 점수
+      [entry('t1', 'a', -1)],
+      [entry('t1', 'a', 10.5)],
+      [entry('t1', 'a', '10')],
+      [{ itemId: 't1', content: 5, selfScore: 1 }],
+      [{ itemId: 5, content: 'a', selfScore: 1 }],
+      [entry('t1', 'x'.repeat(SIMPLE_REVIEW_LIMITS.content + 1), 1)],
+      [...PLAN.map(i => entry(i.id, 'a', 1)), entry('t1', 'a', 1)], // 계획서 항목보다 많다
+    ];
+    for (const raw of bad) expect(sanitizeSimpleReviewEntries(raw, PLAN)).toBeNull();
+  });
+
+  it('제출하려면 항목마다 실적 내용과 본인 점수가 있어야 한다', () => {
+    const full = [entry('t1', '실적', 18), entry('g1', '실적', 45), entry('g2', '실적', 30)];
+    expect(validateSimpleReview(full, PLAN)).toEqual([]);
+    const zero = [entry('t1', '실적', 0), entry('g1', '실적', 0), entry('g2', '실적', 0)];
+    expect(validateSimpleReview(zero, PLAN)).toEqual([]); // 0점도 점수다
+    const errors = validateSimpleReview([entry('t1', '', 18), entry('g1', '실적', null), entry('g2', '   ', null)], PLAN);
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toContain('실적 내용');
+    expect(errors[0]).toContain("'환경 개선'");
+    expect(errors[0]).toContain("'의전'");
+    expect(errors[1]).toContain('본인 점수');
+    expect(errors[1]).toContain("'일정 관리'");
+    expect(validateSimpleReview([], [])).toHaveLength(1); // 계획서 항목이 없으면 제출할 수 없다
+  });
+
+  it('본인 점수 합계 — 빈 점수는 0 으로 센다', () => {
+    expect(simpleSelfTotal([entry('t1', '', 18), entry('g1', '', null), entry('g2', '', 30)])).toBe(48);
+    expect(simpleSelfTotal([])).toBe(0);
+  });
+
+  it('계획서가 바뀌면 저장된 실적을 지금 항목에 맞춘다', () => {
+    const stored = [entry('t1', '과제 실적', 20), entry('old', '없어진 항목', 5), entry('g1', '일반 실적', 50)];
+    const changed = [{ ...PLAN[0], weight: 10 }, PLAN[1], { ...PLAN[2], id: 'g9' }];
+    expect(alignSimpleReviewEntries(stored, changed)).toEqual([
+      entry('t1', '과제 실적', null), // 가중치가 줄어 범위를 벗어난 점수는 비운다
+      entry('g1', '일반 실적', 50),
+      entry('g9', '', null),
+    ]);
+    expect(alignSimpleReviewEntries(null, PLAN)).toEqual(PLAN.map(i => entry(i.id, '', null)));
+    expect(alignSimpleReviewEntries([null, 'x', { itemId: 5 }], PLAN)).toEqual(PLAN.map(i => entry(i.id, '', null)));
+  });
+});
+
+describe('평가 점수(팀장·실장)', () => {
+  const sc = (itemId, score) => ({ itemId, score });
+
+  it('계획서 항목 순서로 맞추고, 모양이 틀리면 거절한다', () => {
+    expect(sanitizeSimpleScores([sc('g1', 40), sc('t1', 17)], PLAN)).toEqual([sc('t1', 17), sc('g1', 40), sc('g2', null)]);
+    expect(sanitizeSimpleScores([], PLAN)).toEqual(PLAN.map(i => sc(i.id, null)));
+    for (const raw of [null, {}, [sc('zz', 1)], [sc('t1', 1), sc('t1', 2)], [sc('t1', 21)], [sc('g2', 31)], [sc('t1', -1)], [sc('t1', 1.5)], [sc('t1', '1')]]) {
+      expect(sanitizeSimpleScores(raw, PLAN)).toBeNull();
+    }
+  });
+
+  it('제출하려면 항목마다 점수가 있어야 한다', () => {
+    expect(validateSimpleScores([sc('t1', 17), sc('g1', 40), sc('g2', 0)], PLAN)).toEqual([]);
+    const errors = validateSimpleScores([sc('t1', 17), sc('g1', null)], PLAN);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("'일정 관리'");
+    expect(errors[0]).toContain("'의전'");
+  });
+
+  it('합계와 계획서 변경 뒤 정렬', () => {
+    expect(simpleScoreTotal([sc('t1', 17), sc('g1', 40), sc('g2', null)])).toBe(57);
+    expect(alignSimpleScores([sc('t1', 20), sc('gone', 3)], [{ ...PLAN[0], weight: 10 }, PLAN[1]])).toEqual([sc('t1', null), sc('g1', null)]);
+  });
+});
+
+describe('평가 단계 표시', () => {
+  const steps = simpleEvalSteps(member, ORGS); // 팀장 → 실장
+  it('제출 전·반려는 모두 아직, 제출 뒤에는 차례대로, 끝나면 모두 끝남', () => {
+    expect(simpleReviewStepStates(null, steps, [])).toEqual(['todo', 'todo']);
+    expect(simpleReviewStepStates('DRAFT', steps, [])).toEqual(['todo', 'todo']);
+    expect(simpleReviewStepStates('RETURNED', steps, ['secTeam'])).toEqual(['todo', 'todo']);
+    expect(simpleReviewStepStates('SUBMITTED', steps, [])).toEqual(['current', 'todo']);
+    expect(simpleReviewStepStates('SUBMITTED', steps, ['secTeam'])).toEqual(['done', 'current']);
+    expect(simpleReviewStepStates('DONE', steps, ['secTeam', 'sec'])).toEqual(['done', 'done']);
+  });
+});
+
+describe('평가 점수 열람 범위', () => {
+  const steps = simpleEvalSteps(member, ORGS); // 팀장(secTeam) → 실장(sec)
+  const scores = [
+    { orgId: 'secTeam', by: 'lead', total: 82 },
+    { orgId: 'sec', by: 'head', total: 86 },
+  ];
+  const see = (uid, extra = {}) =>
+    visibleSimpleScores(scores, { uid, isOwner: false, allAccess: false, ...extra }, steps).map(s => s.by);
+
+  it('본인에게는 아무 점수도 보이지 않는다 — 전체 열람 권한이 있어도', () => {
+    expect(see('m1', { isOwner: true })).toEqual([]);
+    expect(see('m1', { isOwner: true, allAccess: true })).toEqual([]);
+  });
+
+  it('팀장은 자기 단계의 평가만 본다 — 실장의 평가는 보지 못한다', () => {
+    expect(see('lead')).toEqual(['lead']);
+  });
+
+  it('실장은 전부 본다', () => {
+    expect(see('head')).toEqual(['lead', 'head']);
+  });
+
+  it('전체 열람자(HR 마스터·최고관리자)는 전부 본다', () => {
+    expect(see('master', { allAccess: true })).toEqual(['lead', 'head']);
+  });
+
+  it('단계에 없는 사람은 아무것도 보지 못한다', () => {
+    expect(see('hrLead')).toEqual([]);
+    expect(see('m2')).toEqual([]);
+  });
+
+  it('팀장이 바뀌면 새 팀장은 그 단계의 평가를 보고, 실장 평가는 여전히 보지 못한다', () => {
+    const changed = simpleEvalSteps(member, withOrg('secTeam', { leaderId: 'lead2' }));
+    const seen = visibleSimpleScores(scores, { uid: 'lead2', isOwner: false, allAccess: false }, changed).map(s => s.by);
+    expect(seen).toEqual(['lead']);
+    // 물러난 팀장은 자기가 제출한 평가만 남는다(화면을 여는 권한은 서버가 따로 막는다)
+    expect(visibleSimpleScores(scores, { uid: 'lead', isOwner: false, allAccess: false }, changed).map(s => s.by)).toEqual(['lead']);
+  });
+
+  it('지금 단계에 없는 조직에서 남긴 평가는 그 평가를 한 사람과 전체 열람자만 본다', () => {
+    const stray = [...scores, { orgId: 'gone', by: 'x', total: 1 }];
+    const seen = uid => visibleSimpleScores(stray, { uid, isOwner: false, allAccess: false }, steps).map(s => s.by);
+    expect(seen('head')).toEqual(['lead', 'head']);
+    expect(seen('x')).toEqual(['x']);
+    expect(visibleSimpleScores(stray, { uid: 'master', isOwner: false, allAccess: true }, steps)).toHaveLength(3);
   });
 });

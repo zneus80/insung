@@ -13,10 +13,16 @@
  *    - 같은 사람이 아래·위 조직을 함께 맡으면 위 조직 단계 하나로 본다.
  *    - 책임자가 비어 있는 조직은 건너뛴다.
  *  · 구분별 가중치: 양식 기본값은 과제평가 20% · 일반업무 80%. 지정 조직에서 바꿀 수 있다(simpleEvalWeights).
+ *  · 연말 실적·평가(세부 실적 내역, 2026-12-29): 확정된 계획서 항목마다 본인이 실적 내용과 본인 점수를 적어 제출하고,
+ *    위의 단계 순서대로 책임자가 항목별 점수를 준다. 점수는 그 항목의 가중치가 만점이고(가중치 20% → 0~20점),
+ *    합계가 100점 만점 총점이다. 점수·의견은 본인에게 보이지 않고, 윗단계 평가는 아랫단계 평가자에게 보이지 않는다.
  *
  * 화면(메뉴·계획서)과 서버(/api/simple-eval/plan)가 모두 이 파일의 판정을 쓴다 — 기준이 갈리지 않게 한곳에 둔다.
  */
-import type { Organization, SimplePlanItem, SimplePlanSection, SimplePlanStatus } from '@/types';
+import type {
+  Organization, SimplePlanItem, SimplePlanSection, SimplePlanStatus,
+  SimpleReviewEntry, SimpleReviewStatus, SimpleScoreItem,
+} from '@/types';
 
 /** 판정에 쓰는 조직 값 — 화면의 Organization 과 서버의 Firestore 원본을 모두 받는다 */
 export interface SimpleOrg {
@@ -294,4 +300,176 @@ export function validateSimplePlan(items: SimplePlanItem[], weights: SectionWeig
 /** 조직 유형이 간편평가를 지정할 수 있는 유형인가 — 본부·팀 */
 export function canFlagSimpleEval(type: Organization['type'] | string | undefined): boolean {
   return type === 'HEADQUARTERS' || type === 'TEAM';
+}
+
+// ─────────────────────────────────────────────────────────────
+// 연말 세부 실적 내역과 평가 (2026-12-29)
+//   확정된 계획서 항목마다 본인이 실적 내용·본인 점수를 적어 제출 → 팀장 → 실장이 차례로 항목별 점수를 준다.
+//   점수는 그 항목의 가중치가 만점이다(가중치 20% → 0~20점 정수). 합계가 100점 만점 총점.
+// ─────────────────────────────────────────────────────────────
+export const SIMPLE_REVIEW_STATUS_LABEL: Record<SimpleReviewStatus, string> = {
+  DRAFT: '작성 중', SUBMITTED: '제출 완료', RETURNED: '반려', DONE: '평가 완료',
+};
+
+/** 입력 한도 — 화면과 서버가 같이 쓴다 */
+export const SIMPLE_REVIEW_LIMITS = {
+  content: 2000,
+  comment: 1000,
+  reason: 1000,
+} as const;
+
+/** 점수 값이 올바른가 — 0 이상, 그 항목의 가중치 이하인 정수 */
+export function isValidSimpleScore(v: unknown, weight: number): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= weight;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * 받은 실적 목록을 저장할 모양으로 다듬는다 — 모양이 틀리면 null(서버가 거절).
+ * 계획서 항목 순서로 맞추고, 받지 못한 항목은 빈 줄로 채운다. 계획서에 없는 항목·중복·범위 밖 점수는 거절한다.
+ * 내용이 비어 있어도 통과한다(임시저장) — 내용 검증은 validateSimpleReview.
+ */
+export function sanitizeSimpleReviewEntries(raw: unknown, items: SimplePlanItem[]): SimpleReviewEntry[] | null {
+  if (!Array.isArray(raw) || raw.length > items.length) return null;
+  const byId = new Map(items.map(i => [i.id, i]));
+  const got = new Map<string, SimpleReviewEntry>();
+  for (const r of raw) {
+    if (!isRecord(r)) return null;
+    const { itemId, content, selfScore } = r;
+    if (typeof itemId !== 'string' || got.has(itemId)) return null;
+    const item = byId.get(itemId);
+    if (!item || typeof content !== 'string') return null;
+    // 줄 앞 들여쓰기는 살리고 끝의 빈칸만 지운다
+    const text = content.trim() ? content.trimEnd() : '';
+    if (text.length > SIMPLE_REVIEW_LIMITS.content) return null;
+    let score: number | null = null;
+    if (selfScore !== null && selfScore !== undefined) {
+      if (!isValidSimpleScore(selfScore, item.weight)) return null;
+      score = selfScore;
+    }
+    got.set(itemId, { itemId, content: text, selfScore: score });
+  }
+  return items.map(i => got.get(i.id) ?? { itemId: i.id, content: '', selfScore: null });
+}
+
+/** 받은 평가 점수를 저장할 모양으로 다듬는다 — 모양이 틀리면 null. 계획서 항목 순서, 받지 못한 항목은 빈 점수 */
+export function sanitizeSimpleScores(raw: unknown, items: SimplePlanItem[]): SimpleScoreItem[] | null {
+  if (!Array.isArray(raw) || raw.length > items.length) return null;
+  const byId = new Map(items.map(i => [i.id, i]));
+  const got = new Map<string, SimpleScoreItem>();
+  for (const r of raw) {
+    if (!isRecord(r)) return null;
+    const { itemId, score } = r;
+    if (typeof itemId !== 'string' || got.has(itemId)) return null;
+    const item = byId.get(itemId);
+    if (!item) return null;
+    let value: number | null = null;
+    if (score !== null && score !== undefined) {
+      if (!isValidSimpleScore(score, item.weight)) return null;
+      value = score;
+    }
+    got.set(itemId, { itemId, score: value });
+  }
+  return items.map(i => got.get(i.id) ?? { itemId: i.id, score: null });
+}
+
+/** 저장된 실적을 지금 계획서 항목에 맞춘다 — 계획서에 없는 줄은 버리고, 범위를 벗어난 점수는 비운다(계획서를 고친 경우) */
+export function alignSimpleReviewEntries(stored: unknown, items: SimplePlanItem[]): SimpleReviewEntry[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(stored)) {
+    for (const e of stored) if (isRecord(e) && typeof e.itemId === 'string') byId.set(e.itemId, e);
+  }
+  return items.map(i => {
+    const e = byId.get(i.id);
+    return {
+      itemId: i.id,
+      content: typeof e?.content === 'string' ? e.content : '',
+      selfScore: isValidSimpleScore(e?.selfScore, i.weight) ? e.selfScore : null,
+    };
+  });
+}
+
+/** 저장된 평가 점수를 지금 계획서 항목에 맞춘다 */
+export function alignSimpleScores(stored: unknown, items: SimplePlanItem[]): SimpleScoreItem[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(stored)) {
+    for (const e of stored) if (isRecord(e) && typeof e.itemId === 'string') byId.set(e.itemId, e);
+  }
+  return items.map(i => {
+    const e = byId.get(i.id);
+    return { itemId: i.id, score: isValidSimpleScore(e?.score, i.weight) ? e.score : null };
+  });
+}
+
+/** 안내 문장에 넣을 항목 이름 — 앞의 몇 개만 */
+function itemNames(list: SimplePlanItem[]): string {
+  const head = list.slice(0, 3).map(i => `'${i.title}'`).join(', ');
+  return list.length > 3 ? `${head} 외 ${list.length - 3}개` : head;
+}
+
+/**
+ * 제출할 수 있는 실적 내역인가 — 고쳐야 할 점을 문장으로 돌려준다(없으면 빈 배열).
+ * 계획서 항목마다 실적 내용과 본인 점수(0 ~ 가중치)가 있어야 한다.
+ */
+export function validateSimpleReview(entries: SimpleReviewEntry[], items: SimplePlanItem[]): string[] {
+  if (items.length === 0) return ['확정된 업무목표계획서에 항목이 없습니다.'];
+  const byId = new Map(entries.map(e => [e.itemId, e]));
+  const errors: string[] = [];
+  const noContent = items.filter(i => !(byId.get(i.id)?.content ?? '').trim());
+  const noScore = items.filter(i => !isValidSimpleScore(byId.get(i.id)?.selfScore, i.weight));
+  if (noContent.length > 0) errors.push(`실적 내용을 적지 않은 항목이 있습니다: ${itemNames(noContent)}`);
+  if (noScore.length > 0) errors.push(`본인 점수를 적지 않은 항목이 있습니다: ${itemNames(noScore)}`);
+  return errors;
+}
+
+/** 제출할 수 있는 평가인가 — 계획서 항목마다 점수(0 ~ 가중치)가 있어야 한다 */
+export function validateSimpleScores(scores: SimpleScoreItem[], items: SimplePlanItem[]): string[] {
+  if (items.length === 0) return ['확정된 업무목표계획서에 항목이 없습니다.'];
+  const byId = new Map(scores.map(e => [e.itemId, e]));
+  const missing = items.filter(i => !isValidSimpleScore(byId.get(i.id)?.score, i.weight));
+  return missing.length > 0 ? [`점수를 적지 않은 항목이 있습니다: ${itemNames(missing)}`] : [];
+}
+
+/** 본인 점수 합계 — 빈 점수는 0 으로 센다 */
+export function simpleSelfTotal(entries: Pick<SimpleReviewEntry, 'selfScore'>[]): number {
+  return entries.reduce((s, e) => s + (typeof e.selfScore === 'number' ? e.selfScore : 0), 0);
+}
+
+/** 평가 점수 합계 — 빈 점수는 0 으로 센다 */
+export function simpleScoreTotal(scores: Pick<SimpleScoreItem, 'score'>[]): number {
+  return scores.reduce((s, e) => s + (typeof e.score === 'number' ? e.score : 0), 0);
+}
+
+/** 평가 단계별 진행 표시 — 끝남 / 지금 차례 / 아직 */
+export function simpleReviewStepStates(
+  status: SimpleReviewStatus | null | undefined,
+  steps: SimpleEvalStep[],
+  scoredOrgIds: Iterable<string>,
+): SimpleStepState[] {
+  return simpleEvalStepStates(status === 'DONE' ? 'APPROVED' : status === 'SUBMITTED' ? 'PENDING' : null, steps, scoredOrgIds);
+}
+
+/**
+ * 보는 사람이 볼 수 있는 평가(제출된 것) — 평가 점수의 열람 범위는 여기 한곳에서 판정한다.
+ *  · 본인: 없음 — 점수·평가 의견은 본인에게 보이지 않는다(전체 열람 권한이 있어도 자기 것은 보지 못한다)
+ *  · 전체 열람자(HR 마스터·최고관리자): 전부
+ *  · 평가 단계의 책임자: 자기 단계와 그 아래 단계의 평가, 그리고 자기가 제출한 평가. 윗단계의 평가는 보지 못한다
+ *  · 그 밖: 없음
+ */
+export function visibleSimpleScores<T extends { orgId: string; by: string }>(
+  scores: T[],
+  viewer: { uid: string; isOwner: boolean; allAccess: boolean },
+  steps: SimpleEvalStep[],
+): T[] {
+  if (viewer.isOwner) return [];
+  if (viewer.allAccess) return scores;
+  let mine = -1;
+  steps.forEach((s, i) => { if (s.leaderId === viewer.uid) mine = i; });
+  return scores.filter(sc => {
+    if (sc.by === viewer.uid) return true;
+    if (mine < 0) return false;
+    const at = steps.findIndex(s => s.orgId === sc.orgId);
+    return at >= 0 && at <= mine;
+  });
 }

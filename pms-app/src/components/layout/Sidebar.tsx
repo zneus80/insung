@@ -441,7 +441,7 @@ export default function Sidebar() {
   const [weeklyNew, setWeeklyNew] = useState(false);
   const [progressDoneNew, setProgressDoneNew] = useState(false); // 전사 완료 신규
   const [formSubmitsNew, setFormSubmitsNew] = useState(false); // 전사 육성면담서·자기평가 신규 제출
-  const [simplePlanPending, setSimplePlanPending] = useState(0); // 간편평가 — 내가 승인할 업무목표계획서 수
+  const [simplePlanPending, setSimplePlanPending] = useState(0); // 간편평가 — 내가 승인할 업무목표계획서 수 + 내가 평가할 실적 내역 수
   // 모바일 전체메뉴 드로어 — 경로가 바뀌면 자동으로 닫는다.
   const [mobileOpen, setMobileOpen] = useState(false);
   useEffect(() => { setMobileOpen(false); }, [pathname]);
@@ -560,14 +560,15 @@ export default function Sidebar() {
     return () => { cancelled = true; };
   }, [userProfile, pathname]);
 
-  // 간편평가 — 내 승인 차례인 업무목표계획서 수(범위 안 조직의 책임자만 조회). 화면에서 승인·반려하면 다시 센다.
+  // 간편평가 — 내 승인 차례인 업무목표계획서 수와 내 평가 차례인 실적 내역 수(범위 안 조직의 책임자만 조회).
+  // 화면에서 승인·반려·평가하면 다시 센다.
   const leadsSimpleEvalScope = simpleEval.leadsScope;
   useEffect(() => {
     if (!userProfile || !leadsSimpleEvalScope) return;
     let cancelled = false;
     const refresh = () => {
       getSimplePlanSummary(activeYear)
-        .then(s => { if (!cancelled) setSimplePlanPending(s.pendingMine); })
+        .then(s => { if (!cancelled) setSimplePlanPending(s.pendingMine + (s.pendingScoreMine ?? 0)); })
         .catch(() => { /* 무시 */ });
     };
     refresh();

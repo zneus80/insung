@@ -383,26 +383,67 @@ function BackupContent() {
         ), '1on1');
 
         // 간편평가 업무목표계획서 — 항목마다 한 줄(작성된 것이 있을 때만 시트를 만든다)
+        // 연말 세부 실적 내역(실적 내용·본인 점수·팀장/실장 평가)은 제출된 뒤의 것만 싣는다 — 작성 중·반려 상태의 내용은 화면에서도 본인만 본다
         interface SimplePlanDoc {
           userId?: string; cycleYear?: number; organizationId?: string; status?: string; approvedAt?: unknown;
           approvals?: { label?: string; byName?: string }[];
-          items?: { section?: string; title?: string; weight?: number; detail?: string; schedule?: string }[];
+          items?: { id?: string; section?: string; title?: string; weight?: number; detail?: string; schedule?: string }[];
+          review?: {
+            status?: string; submittedAt?: unknown; completedAt?: unknown;
+            entries?: { itemId?: string; content?: string; selfScore?: number | null }[];
+            scores?: { label?: string; byName?: string; comment?: string; items?: { itemId?: string; score?: number | null }[] }[];
+          } | null;
         }
         const SIMPLE_PLAN_STATUS: Record<string, string> = { DRAFT: '작성 중', PENDING: '승인 요청 중', APPROVED: '확정', REJECTED: '반려' };
-        const simplePlanRows = ((collMap.simpleEvalSheets ?? []) as SimplePlanDoc[]).flatMap(s => {
+        const SIMPLE_REVIEW_STATUS: Record<string, string> = { DRAFT: '작성 중', SUBMITTED: '평가 진행 중', RETURNED: '반려', DONE: '평가 완료' };
+        const simplePlanDocs = (collMap.simpleEvalSheets ?? []) as SimplePlanDoc[];
+        // 실적 내역은 계획서가 확정된 문서에서만 유효하다(서버 판정과 같은 기준)
+        const liveReview = (s: SimplePlanDoc) => (s.status === 'APPROVED' ? (s.review ?? null) : null);
+        const reviewShown = (s: SimplePlanDoc) => liveReview(s)?.status === 'SUBMITTED' || liveReview(s)?.status === 'DONE';
+        // 평가 한 건마다 열 이름을 붙인다 — 한 사람의 평가자 호칭이 겹치면 '팀장(2)' 처럼 구분한다
+        const scoresWithCol = (s: SimplePlanDoc) => {
+          const seen: Record<string, number> = {};
+          return (reviewShown(s) ? (s.review?.scores ?? []) : []).map(sc => {
+            const name = sc.label || '평가자';
+            seen[name] = (seen[name] ?? 0) + 1;
+            return { ...sc, col: seen[name] > 1 ? `${name}(${seen[name]})` : name };
+          });
+        };
+        // 평가 칸 이름(팀장·실장 등) — 모든 줄이 같은 열 순서를 갖도록 먼저 모은다
+        const simpleScoreLabels = [...new Set(simplePlanDocs.flatMap(s => scoresWithCol(s).map(sc => sc.col)))];
+        const simplePlanRows = simplePlanDocs.flatMap(s => {
           const base = {
             '대상자': userMap[s.userId ?? ''] ?? s.userId ?? '', '연도': s.cycleYear ?? '',
             '소속': orgMap[s.organizationId ?? ''] ?? '', '상태': SIMPLE_PLAN_STATUS[s.status ?? ''] ?? s.status ?? '',
             '승인': (s.approvals ?? []).map(a => `${a.label ?? ''} ${a.byName ?? ''}`.trim()).join(' → '),
             '확정일': fmtDate(s.approvedAt),
           };
+          const rv = liveReview(s);
+          const shown = reviewShown(s);
+          const scored = scoresWithCol(s);
           const items = Array.isArray(s.items) && s.items.length > 0 ? s.items : [null];
-          return items.map(it => ({
-            ...base,
-            '구분': it ? (it.section === 'TASK' ? '과제평가' : '일반업무') : '',
-            '목표(평가)항목': it?.title ?? '', '가중치(%)': it?.weight ?? '',
-            '달성목표 세부내용': it?.detail ?? '', '추진 일정': it?.schedule ?? '',
-          }));
+          return items.map(it => {
+            const entry = shown && it ? (rv?.entries ?? []).find(e => e.itemId === it.id) : undefined;
+            const scoreCols: Record<string, number | string> = {};
+            for (const label of simpleScoreLabels) {
+              const sc = scored.find(x => x.col === label);
+              const v = it ? sc?.items?.find(x => x.itemId === it.id)?.score : undefined;
+              scoreCols[`${label} 평가`] = typeof v === 'number' ? v : '';
+              scoreCols[`${label} 평가 의견`] = sc?.comment ?? '';
+            }
+            return {
+              ...base,
+              '구분': it ? (it.section === 'TASK' ? '과제평가' : '일반업무') : '',
+              '목표(평가)항목': it?.title ?? '', '가중치(%)': it?.weight ?? '',
+              '달성목표 세부내용': it?.detail ?? '', '추진 일정': it?.schedule ?? '',
+              '실적 상태': rv?.status ? (SIMPLE_REVIEW_STATUS[rv.status] ?? rv.status) : '',
+              '실적 제출일': shown ? fmtDate(rv?.submittedAt) : '',
+              '실적 내용': entry?.content ?? '',
+              '본인 점수': typeof entry?.selfScore === 'number' ? entry.selfScore : '',
+              ...scoreCols,
+              '평가 완료일': rv?.status === 'DONE' ? fmtDate(rv?.completedAt) : '',
+            };
+          });
         });
         if (simplePlanRows.length > 0) {
           XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(simplePlanRows), '업무목표계획서');

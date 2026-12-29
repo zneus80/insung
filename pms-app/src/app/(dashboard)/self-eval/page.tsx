@@ -17,6 +17,7 @@ import { isUnder6mAtYearEnd } from '@/lib/tenure';
 import { shiftEnterSubmit, cn } from '@/lib/utils';
 import { useEscToClose } from '@/hooks/useEscToClose';
 import Header from '@/components/layout/Header';
+import SimpleEvalGate from '@/components/simple-eval/SimpleEvalGate';
 import { useEvalPeriod, EvalPeriodNotice } from '@/components/evaluation/EvalPeriodGate';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -66,6 +67,11 @@ function buildGeneralByWeek(docs: WeeklyTask[], uid: string, nameById: Record<st
     .sort((a, b) => b.week - a.week);
 }
 export default function SelfEvalPage() {
+  // 간편평가 대상자는 자기평가 대신 업무목표계획서의 '내 실적'(세부 실적 내역)을 쓴다 — 주소로 직접 들어와도 안내만 보여 준다
+  return <SimpleEvalGate title="자기평가"><SelfEvalContent /></SimpleEvalGate>;
+}
+
+function SelfEvalContent() {
   const { userProfile } = useAuth();
   const { beforePeriod, startDate } = useEvalPeriod(); // 평가기간 전 — 제출만 차단(작성·임시저장 허용)
   const { activeYear: year, isYearLocked } = useActiveYear();

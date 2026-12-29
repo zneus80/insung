@@ -9,6 +9,7 @@ import {
   getHrAdmins, createNotification, getOrganizations, getAllUsers,
 } from '@/lib/firestore';
 import { notifyEvalReviewer } from '@/lib/eval-notifications';
+import { isSimpleEvalTarget, simpleEvalSteps } from '@/lib/simple-eval';
 import { isUnder3mAtYearEnd } from '@/lib/tenure';
 import Header from '@/components/layout/Header';
 import { useEvalPeriod, EvalPeriodNotice } from '@/components/evaluation/EvalPeriodGate';
@@ -190,6 +191,22 @@ function MentoringContent() {
                       : userProfile.role === 'TEAM_LEAD' ? 'HQ'
                       : 'EXEC';
           const subject = allUsers.find(u => u.id === userProfile.id) ?? userProfile;
+          // 간편평가 대상자(lib/simple-eval.ts)는 표준 평가 라인 대신 간편평가의 첫 평가자(팀원: 팀장 / 팀장: 실장)에게 알린다.
+          // 위에 평가자가 없는 사람(지정 조직의 책임자)은 알릴 사람이 없다.
+          if (isSimpleEvalTarget(subject, allOrgs)) {
+            const first = simpleEvalSteps(subject, allOrgs)[0];
+            if (first && first.leaderId !== userProfile.id) {
+              await createNotification({
+                userId: first.leaderId,
+                type: 'MENTORING_SUBMITTED',
+                category: 'MENTORING',
+                title: `${userProfile.name}님 육성면담서 제출`,
+                message: `${userProfile.name}님이 ${year}년 육성면담서를 제출했습니다.`,
+                link: `/simple-plan?user=${userProfile.id}&view=result`,
+                read: false,
+              });
+            }
+          } else {
           const res = await notifyEvalReviewer({
             subject,
             fromUserId: userProfile.id,
@@ -214,6 +231,7 @@ function MentoringContent() {
               link: '/evaluation/team',
               allOrgs, allUsers,
             });
+          }
           }
         } catch (err) {
           console.error('[육성면담서 알림] 실패:', err);

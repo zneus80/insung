@@ -727,7 +727,9 @@ export interface SimplePlanApproval {
 }
 
 export interface SimplePlanEvent {
-  type: 'SUBMITTED' | 'APPROVED' | 'REJECTED' | 'WITHDRAWN' | 'REOPENED';
+  type: 'SUBMITTED' | 'APPROVED' | 'REJECTED' | 'WITHDRAWN' | 'REOPENED'
+    // 연말 실적·평가 — 실적 제출 / 실적 회수 / 실적 반려 / 평가 제출 / 평가 수정 시작
+    | 'RESULT_SUBMITTED' | 'RESULT_WITHDRAWN' | 'RESULT_RETURNED' | 'SCORED' | 'SCORE_REOPENED';
   by: string;
   byName: string;
   at: Date;
@@ -756,8 +758,59 @@ export interface SimpleEvalSheet {
   approvedAt?: Date | null;
   /** 진행 이력(최근 것만 보관) */
   history?: SimplePlanEvent[];
+  /** 연말 실적·평가(세부 실적 내역) — 계획서가 확정된 뒤에 붙는다 */
+  review?: SimpleReview | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+// ── 간편평가 — 연말 세부 실적 내역과 평가 (2026-12-29) ──
+//  확정된 계획서 항목마다 본인이 실적 내용과 본인 점수를 적어 제출하고, 팀장 → 실장이 차례로 항목별 점수를 준다.
+//  점수는 그 항목의 가중치가 만점이다(가중치 20% → 20점 만점). 합계가 100점 만점 총점.
+/** 실적 한 줄 — 계획서 항목 하나에 대한 실적 내용과 본인 점수 */
+export interface SimpleReviewEntry {
+  /** SimplePlanItem.id */
+  itemId: string;
+  /** 실적 내용 */
+  content: string;
+  /** 본인 점수(0 ~ 그 항목의 가중치, 정수). 아직 적지 않았으면 null */
+  selfScore: number | null;
+}
+
+/** 평가 점수 한 줄 — 계획서 항목 하나에 대한 평가자 점수 */
+export interface SimpleScoreItem {
+  itemId: string;
+  /** 0 ~ 그 항목의 가중치, 정수. 아직 적지 않았으면 null(임시저장) */
+  score: number | null;
+}
+
+/** 평가자 한 사람이 제출한 평가 — 어느 조직의 책임자 단계에서 누가 평가했는지 */
+export interface SimpleReviewScore {
+  orgId: string;
+  /** 단계 호칭(팀장·실장 등) — 평가 당시 표기 */
+  label: string;
+  by: string;
+  byName: string;
+  at: Date;
+  items: SimpleScoreItem[];
+  /** 평가 의견(선택) */
+  comment: string;
+}
+
+/** 작성 중 → 제출(평가 진행) → 완료 / 반려(본인이 고쳐 다시 제출) */
+export type SimpleReviewStatus = 'DRAFT' | 'SUBMITTED' | 'RETURNED' | 'DONE';
+
+export interface SimpleReview {
+  status: SimpleReviewStatus;
+  entries: SimpleReviewEntry[];
+  submittedAt?: Date | null;
+  /** 마지막 단계 평가까지 끝난 때. 위에 평가자가 없는 사람은 제출한 때 */
+  completedAt?: Date | null;
+  returned?: { orgId: string; label: string; by: string; byName: string; at: Date; reason: string } | null;
+  /** 제출된 평가 — 아래 단계부터 차례대로 */
+  scores: SimpleReviewScore[];
+  /** 평가자 임시저장 — 조직 id 별. 반려되면 그때까지 제출된 평가도 여기로 옮겨 둔다(다시 평가할 때 미리 채움) */
+  drafts?: Record<string, { by: string; items: SimpleScoreItem[]; comment: string; at: Date }>;
 }
 
 // ─────────────────────────────────────────────
@@ -867,6 +920,8 @@ export type NotificationType =
   | 'SIMPLE_PLAN_SUBMITTED' // 간편평가 업무목표계획서 승인 요청 → 다음 승인자
   | 'SIMPLE_PLAN_APPROVED'  // 간편평가 업무목표계획서 확정 → 작성자
   | 'SIMPLE_PLAN_REJECTED'  // 간편평가 업무목표계획서 반려 → 작성자
+  | 'SIMPLE_RESULT_SUBMITTED' // 간편평가 세부 실적 내역 제출·평가 차례 → 다음 평가자
+  | 'SIMPLE_RESULT_RETURNED'  // 간편평가 세부 실적 내역 반려 → 작성자
   | 'GOAL_COMMENT'        // 핵심목표 진행 코멘트 (v0.75)
   | 'WEEKLY_TASK_COMMENT' // 주간업무 팀 코멘트 (v0.75)
   | 'WEEKLY_TASK_SUBMITTED' // 주간업무보고 저장 → 조직 임원에게 알림

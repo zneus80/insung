@@ -3310,6 +3310,7 @@ const EMAIL_NOTIFY_TYPES = new Set<string>([
   'GOAL_APPROVED', 'GOAL_REJECTED',                                 // 최종 결과 → 본인
   'SIMPLE_PLAN_SUBMITTED',                                          // 간편평가 계획서 승인 요청 → 승인자
   'SIMPLE_PLAN_APPROVED', 'SIMPLE_PLAN_REJECTED',                   // 간편평가 계획서 결과 → 본인
+  'SIMPLE_RESULT_SUBMITTED', 'SIMPLE_RESULT_RETURNED',              // 간편평가 실적 내역 평가 요청 → 평가자 / 반려 → 본인
   'SELF_EVAL_SUBMITTED', 'MENTORING_SUBMITTED',                     // 평가 라인 제출 → 검토자
   'EVAL_LEAD_REVIEWED', 'EVAL_HQ_REVIEWED',                         // 평가 단계 전달 → 상위자
   'EVALUATION_PUBLISHED',                                           // 평가결과 공개 → 본인
