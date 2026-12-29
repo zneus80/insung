@@ -10,9 +10,9 @@
  *      내 실적: 연말에 확정된 계획서 항목마다 실적 내용과 본인 점수를 적어 제출한다(세부 실적 내역).
  *        점수는 항목의 가중치가 만점이다. 평가 점수와 진행 상황은 본인에게 보이지 않는다.
  *      승인·평가: 책임자는 본인이 단계에 든 사람의 계획서를 승인·반려하고, 연말에는 실적 내역을 보고 항목별 점수를 준다.
- *  · overview — HR 마스터의 '간편평가조직'(/admin/simple-eval · 메뉴는 'HR 이력' 묶음. 2026-12-29 개발자 결정)
- *      간편평가 대상자 전원의 계획서·실적·평가 진행을 조회만 한다. 종전에는 '업무목표계획서' 메뉴의 전체 조회 탭이었고
- *      최고관리자도 볼 수 있었다 — 이제 HR 마스터만 본다(서버도 같은 기준 — lib/simple-eval.ts canViewAllSimpleEval).
+ *  · overview — 전체 열람자(HR 마스터·HR 관리자·최고관리자)의 '간편평가조직'(/admin/simple-eval · 메뉴는 'HR 이력' 묶음. 2026-12-29 개발자 결정)
+ *      간편평가 대상자 전원의 계획서·실적·평가 진행을 조회만 한다. 종전 '업무목표계획서' 메뉴의 전체 조회 탭을 옮긴 것이다.
+ *      누가 보는지는 lib/simple-eval.ts canViewAllSimpleEval 한곳에서 따진다(서버·메뉴와 같은 기준).
  *
  * 자료는 서버(/api/simple-eval/plan)만 읽고 쓴다 — 누가 무엇을 볼 수 있는지는 서버가 정한다.
  * 화면의 탭·버튼 노출은 서버가 내려준 값(view.can · view.review.can)을 그대로 따른다.
@@ -128,7 +128,7 @@ const stepLine = (steps: { label: string; leaderName: string }[]) =>
 
 type Tab = 'mine' | 'result' | 'list';
 
-/** 화면 종류 — work: 대상자·책임자의 '업무목표계획서' · overview: HR 마스터의 '간편평가조직'(조회만) */
+/** 화면 종류 — work: 대상자·책임자의 '업무목표계획서' · overview: 전체 열람자의 '간편평가조직'(조회만) */
 export type SimplePlanScreenMode = 'work' | 'overview';
 
 const WORK_PATH = '/simple-plan';
@@ -161,7 +161,7 @@ export default function SimplePlanScreen({ mode }: { mode: SimplePlanScreenMode 
   }, [leadsScope, activeYear]);
   const listBadge = leadsScope ? pendingCount : 0;
 
-  // 전체 조회는 '간편평가조직'으로 옮겼다 — HR 마스터가 예전 주소(/simple-plan)로 들어오면 그쪽으로 보낸다.
+  // 전체 조회는 '간편평가조직'으로 옮겼다 — 전체 열람자(HR 마스터·HR 관리자·최고관리자)가 예전 주소(/simple-plan)로 들어오면 그쪽으로 보낸다.
   // 본인이 대상자이거나 책임자이면 이 화면을 그대로 쓴다(내 계획서·내 실적·승인·평가).
   const rawUser = params.get('user') ?? '';
   const rawView = params.get('view') ?? '';
@@ -176,7 +176,7 @@ export default function SimplePlanScreen({ mode }: { mode: SimplePlanScreenMode 
     router.replace(q ? `${OVERVIEW_PATH}?${q}` : OVERVIEW_PATH);
   }, [moveToOverview, rawUser, rawView, router]);
 
-  // 간편평가조직은 전체 열람 자격이 있는 사람(HR 마스터)만 연다 — 아니면 대시보드로 돌려보내고 아무것도 그리지 않는다.
+  // 간편평가조직은 전체 열람 자격이 있는 사람(HR 마스터·HR 관리자·최고관리자)만 연다 — 아니면 대시보드로 돌려보내고 아무것도 그리지 않는다.
   // (자료는 어차피 서버가 내려주지 않는다. 메뉴·서버와 같은 판정 canViewAllSimpleEval 을 쓴다)
   const overviewDenied = overview && !!userProfile && !canViewAllSimpleEval(userProfile);
   useEffect(() => {
@@ -195,7 +195,7 @@ export default function SimplePlanScreen({ mode }: { mode: SimplePlanScreenMode 
 
   const hasMine = !overview && simpleEval.isTarget;
   // 목록 — 업무목표계획서에서는 책임자의 '승인·평가', 간편평가조직에서는 전체 조회.
-  // 누구 것을 내려줄지는 서버가 정한다(책임자는 본인이 단계에 든 사람, HR 마스터는 전체)
+  // 누구 것을 내려줄지는 서버가 정한다(책임자는 본인이 단계에 든 사람, 전체 열람자는 전체)
   const hasList = overview || simpleEval.leadsScope;
   const listPath = overview ? OVERVIEW_PATH : `${WORK_PATH}?tab=list`;
   const detailBase = overview ? OVERVIEW_PATH : WORK_PATH;
