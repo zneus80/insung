@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
@@ -15,7 +15,7 @@ import {
   evalWriteMessage,
   getIndividualEvaluationsByOrg,
   getUsersByOrganization,
-  getAllUsers,
+  getAllUsersWithRaw,
   getOrganizations,
   getWeeklyTasksByMembersAndYearAllOrgs,
   listInnovationActivities,
@@ -28,7 +28,8 @@ import {
 import type { Organization, OrganizationEvaluation } from '@/types';
 import { notifyEvalReviewer } from '@/lib/eval-notifications';
 import { evalExclusionReason, evalExclusionText, isEvalExcluded } from '@/lib/eval-exclusion';
-import { approverTitle } from '@/lib/approval-filters';
+import { opinionAuthorHolds, type EvalPerson } from '@/lib/eval-write-authz';
+import { approverTitle, isLeaderlessHome } from '@/lib/approval-filters';
 import { compareUserByRoleHire } from '@/lib/user-sort';
 import { getPmIds, getPerformerIds } from '@/lib/innovation';
 import Header from '@/components/layout/Header';
@@ -54,6 +55,11 @@ import type {
 } from '@/types';
 
 const GRADES: EvaluationGrade[] = ['A', 'B', 'C', 'D', 'E'];
+
+/** 평가 권한 판정(lib/eval-write-authz.ts)에 넘기는 최소 사용자 정보 */
+function toEvalPerson(u: User): EvalPerson {
+  return { id: u.id, role: u.role, organizationId: u.organizationId ?? null, isActive: !!u.isActive };
+}
 
 const GRADE_COLOR: Record<EvaluationGrade, string> = {
   A: 'bg-blue-100 text-blue-700',
@@ -106,12 +112,14 @@ export default function EvaluationTeamPage() {
   }
 
   // 팀장 또는 본부장(HQ leader) 또는 차순위 임원(EXEC_SUB) 진입 허용
-  // 조직 체인 기반 effectiveEvalRole 로 판단 — role 필드는 보조 fallback
+  // 조직 체인 기반 effectiveEvalRole 로 판단 — role 필드는 보조 fallback.
+  //  역할만 팀장이고 평가 권한이 없는 계정(유효 역할 MEMBER — 다른 사람이 책임자인 조직에 소속만 된 경우)은 들어오지 못한다
+  //  (서버 lib/eval-write-authz.ts 와 같은 기준, 2026-12-29).
   const canEnter =
     effectiveEvalRole === 'TEAM_LEAD' ||
     effectiveEvalRole === 'HQ_HEAD' ||
     effectiveEvalRole === 'EXEC_SUB' ||
-    userProfile.role === 'TEAM_LEAD'; // legacy fallback
+    (userProfile.role === 'TEAM_LEAD' && effectiveEvalRole !== 'MEMBER'); // legacy fallback
   if (!canEnter) {
     return (
       <div className="flex flex-col h-full">
@@ -154,6 +162,12 @@ function TeamLeadEvalView() {
   const [allOrgsCache, setAllOrgsCache] = useState<Organization[]>([]);
   const [activeOrgTab, setActiveOrgTab] = useState<string>(''); // 팀별 탭 활성 orgId
   const [allUsersCache, setAllUsersCache] = useState<User[]>([]);
+  // 추천 작성자의 자격 판정(서버와 같은 함수 — lib/eval-write-authz.ts)에 넘길 사용자 목록
+  const evalPeople = useMemo<EvalPerson[]>(() => allUsersCache.map(toEvalPerson), [allUsersCache]);
+  // 작성자 자격은 서버와 같은 자료로 본다 — 표시범위 잠금으로 가려진 계정까지 든 사용자 원본, 보관 조직까지 든 조직 전체.
+  //  이 둘은 판정에만 쓰고 화면에는 내지 않는다(이름은 allUsersCache 에서만 찾는다).
+  const [allUsersRawCache, setAllUsersRawCache] = useState<User[]>([]);
+  const [allOrgsRawCache, setAllOrgsRawCache] = useState<Organization[]>([]);
   // 본인 소속 부문/공장의 조직평가 등급
   const [myDivision, setMyDivision] = useState<Organization | null>(null);
   const [myDivisionGrade, setMyDivisionGrade] = useState<EvaluationGrade | null>(null);
@@ -175,13 +189,16 @@ function TeamLeadEvalView() {
       const allOrgsRaw = await getOrganizations();
       const allOrgs = allOrgsRaw.filter(o => !o.archivedAt); // 보관 조직 제외 — 옛 조직이 스코프에 섞이는 문제 차단
       setAllOrgsCache(allOrgs);
+      setAllOrgsRawCache(allOrgsRaw);
       // 본부장 판별: leaderId 가 본인이고 HEADQUARTERS 인 조직 또는 본인 소속이 HQ
       // (role 이 TEAM_LEAD 든 EXECUTIVE 든 HQ leader 이면 본부장으로 간주 — CLAUDE.md 차순위 임원 케이스)
       const myLedHQ = allOrgs.filter(o => o.leaderId === userProfile.id && o.type === 'HEADQUARTERS');
       const myOrg = allOrgs.find(o => o.id === userProfile.organizationId);
       // fallback: leader 미지정 환경에서 본인 소속이 HQ + 본인이 EXECUTIVE/TEAM_LEAD 면 본부장으로 간주
+      //  — 그 본부의 책임자가 비어 있을 때만(책임자 미지정 보정). 다른 사람이 책임자인 본부에 소속만 된 경우는 아니다.
+      const homeUnset = isLeaderlessHome(myOrg);
       const fallbackHQ = myLedHQ.length === 0
-        && myOrg?.type === 'HEADQUARTERS'
+        && myOrg?.type === 'HEADQUARTERS' && homeUnset
         && (userProfile.role === 'EXECUTIVE' || userProfile.role === 'TEAM_LEAD')
           ? [myOrg]
           : [];
@@ -237,15 +254,15 @@ function TeamLeadEvalView() {
       } else if (detectedHQHead) {
         scopeOrgIds = [...new Set(hqOrgs.flatMap(o => getDescendantIds(o.id, allOrgs)))];
       } else {
-        // 다중 팀 겸직 지원 — home team + 본인이 leaderId 인 모든 team descendants
+        // 다중 팀 겸직 지원 — 본인이 leaderId 인 모든 team descendants (+ 책임자가 비어 있는 home team)
         const ledTeams = allOrgs.filter(o => o.leaderId === userProfile.id);
         const ledIds = ledTeams.flatMap(o => getDescendantIds(o.id, allOrgs));
-        scopeOrgIds = Array.from(new Set([userProfile.organizationId, ...ledIds]));
+        scopeOrgIds = Array.from(new Set([...(homeUnset ? [userProfile.organizationId] : []), ...ledIds]));
       }
 
       // 사용자·목표·평가 fetch
       const [allUsers, allGoals, evalLists] = await Promise.all([
-        getAllUsers().then(us => { setAllUsersCache(us); return us; }),
+        getAllUsersWithRaw().then(({ users: us, raw }) => { setAllUsersCache(us); setAllUsersRawCache(raw); return us; }),
         scopeOrgIds.length > 1
           ? getGoalsByOrganizations(scopeOrgIds, year)
           : getGoalsByOrganization(scopeOrgIds[0] ?? userProfile.organizationId, year),
@@ -734,6 +751,18 @@ function TeamLeadEvalView() {
             const alreadySubmittedByMe = isHQ2ndOpinion ? !!ie?.hqReviewedBy : !!ie?.leadSubmittedBy;
             // 내가 제출해 둔 추천 등급(없으면 '') — 등급 버튼을 다시 눌러 해제할 때 기준
             const mySubmittedGrade: EvaluationGrade | '' = alreadySubmittedByMe ? ((isHQ2ndOpinion ? ie?.hqGrade : ie?.leadGrade) ?? '') : '';
+            // 추천은 쓴 사람의 것(2026-12-30) — 이 칸을 다른 평가자가 써 두었고 그 사람이 지금도 이 대상자의 같은 칸을 쓸 수 있으면
+            //  수정·회수할 수 없다. 쓴 사람이 자리를 옮기거나 비활성화되어 더는 쓸 수 없으면 이어서 수정·회수할 수 있다.
+            //  (서버 /api/evaluation/grade 가 같은 함수로 다시 확인한다 — lib/eval-write-authz.ts opinionAuthorHolds)
+            const opinionAuthorId = isHQ2ndOpinion ? ie?.hqReviewedBy : ie?.leadSubmittedBy;
+            const writtenByOther = !!opinionAuthorId && opinionAuthorId !== userProfile?.id;
+            // 이름은 화면용 목록에서만 찾는다 — 표시범위 잠금으로 가려진 계정·삭제된 계정은 '다른 평가자'(서버의 거절 문구도 같다)
+            const opinionAuthorName = (writtenByOther ? allUsersCache.find(u => u.id === opinionAuthorId)?.name : '') || '다른 평가자';
+            const opinionAuthor = writtenByOther ? allUsersRawCache.find(u => u.id === opinionAuthorId) : undefined;
+            const lockedByAuthor = writtenByOther && opinionAuthorHolds(
+              opinionAuthor && opinionAuthor.isActive !== false ? toEvalPerson(opinionAuthor) : null,
+              toEvalPerson(member), isHQ2ndOpinion ? 'HQ' : 'LEAD', allOrgsRawCache, evalPeople,
+            );
             const canHQInput = isHQ2ndOpinion ? !!ie?.leadSubmittedBy : true;
             const op = opinions[member.id] ?? { grade: '', comment: '' };
             const leadOp = leadOpinionByMember[member.id];
@@ -794,14 +823,22 @@ function TeamLeadEvalView() {
                         (자기평가 {selfEvals[member.id]?.status === 'SUBMITTED' ? '제출✓' : '미제출'} · 육성면담서 {mentoringForms[member.id]?.status === 'SUBMITTED' ? '제출✓' : '미제출'})
                       </div>
                     )}
+                    {writtenByOther && !isReviewed && (
+                      <div className={`rounded-lg border px-3 py-2 text-xs ${lockedByAuthor ? 'bg-amber-50 border-amber-200 text-amber-700' : 'bg-gray-50 border-gray-200 text-gray-600'}`}>
+                        <b>{opinionAuthorName}</b>님이 작성한 추천입니다.{' '}
+                        {lockedByAuthor
+                          ? '작성한 사람만 수정·회수할 수 있습니다.'
+                          : '작성자가 지금은 이 추천을 쓸 자격이 없어, 이어서 수정·회수할 수 있습니다.'}
+                      </div>
+                    )}
                     <div>
                       <p className="text-xs text-gray-500 mb-2">
                         등급 선택
-                        {!isReviewed && !locked && ready && <span className="ml-1.5 text-[11px] font-normal text-gray-400">— 선택한 등급을 한 번 더 누르면 해제됩니다</span>}
+                        {!isReviewed && !locked && ready && !lockedByAuthor && <span className="ml-1.5 text-[11px] font-normal text-gray-400">— 선택한 등급을 한 번 더 누르면 해제됩니다</span>}
                       </p>
                       <div className="flex gap-2">
                         {GRADES.map(g => (
-                          <button key={g} disabled={isReviewed || saving === member.id || locked || !ready}
+                          <button key={g} disabled={isReviewed || saving === member.id || locked || !ready || lockedByAuthor}
                             title={op.grade === g ? '한 번 더 누르면 해제' : undefined}
                             onClick={() => {
                               if (op.grade === g) {
@@ -823,13 +860,15 @@ function TeamLeadEvalView() {
                       <p className="text-xs text-gray-500 mb-1.5">의견 <span className="text-[11px] font-normal text-gray-400">— 육성면담서와 인사평가 등급에 대한 종합의견을 작성하십시오 (필수)</span></p>
                       <textarea value={op.comment}
                         onChange={e => setOpinions(p => ({ ...p, [member.id]: { ...p[member.id], comment: e.target.value } }))}
-                        onKeyDown={shiftEnterSubmit(() => handleSubmitOpinion(member.id), !isReviewed && saving !== member.id && !!op.grade && !locked && !beforePeriod && ready)}
-                        disabled={isReviewed || saving === member.id || locked || !ready} rows={2} placeholder="등급 의견의 이유를 작성해주세요 (Shift+Enter 제출)"
+                        onKeyDown={shiftEnterSubmit(() => handleSubmitOpinion(member.id), !isReviewed && saving !== member.id && !!op.grade && !locked && !beforePeriod && ready && !lockedByAuthor)}
+                        disabled={isReviewed || saving === member.id || locked || !ready || lockedByAuthor} rows={2} placeholder="등급 의견의 이유를 작성해주세요 (Shift+Enter 제출)"
                         className="w-full resize-none rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-50" />
                     </div>
                     <div className="flex justify-end items-center gap-2 flex-wrap">
                       {isReviewed ? (
                         <span className="text-xs text-green-600 font-medium">제출 완료 (상위 검토 진행됨)</span>
+                      ) : lockedByAuthor ? (
+                        <span className="text-xs text-gray-500 font-medium">제출됨 · {opinionAuthorName}님 작성</span>
                       ) : alreadySubmittedByMe ? (
                         <>
                           <span className="text-xs text-blue-600 mr-auto">제출됨 · 상위 확정 전</span>

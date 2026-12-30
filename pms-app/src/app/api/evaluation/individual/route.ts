@@ -10,8 +10,13 @@ export const dynamic = 'force-dynamic';
  *
  * body: { mode: 'single' | 'org' | 'all', userId?, orgId?, year }
  *  - single: 특정 사용자의 해당 연도 평가 1건
- *  - org:    특정 조직의 해당 연도 평가 목록
+ *  - org:    특정 조직에 '지금 소속된 사람들'의 해당 연도 평가 목록
  *  - all:    해당 연도 전체(권한 범위 내)
+ *
+ * 【열람 기준 — 2026-12-30 개발자 원칙】 다른 사람의 문서는 **그 사람의 지금 소속**이 요청자의 범위 안일 때만 내려준다.
+ *   기록은 사람을 따라간다 — 문서에 적힌 소속(organizationId)은 판정에 쓰지 않는다(lib/eval-authz.ts evalOwnerOrgId).
+ *   그래서 조직을 떠난 사람의 문서(지난 연도 포함)는 옛 조직의 책임자에게 내려가지 않고 새 조직의 책임자에게 내려가며,
+ *   퇴사(비활성)한 사람의 문서는 본인·전체 열람자만 받는다. 아래 범위는 모두 '사람의 지금 소속'에 대한 것이다.
  *
  * 【Phase 2a】 조직 체인 스코프 기반 권한:
  *   - HR(관리자·마스터)·CEO → 전체
@@ -30,8 +35,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, Firestore, Timestamp } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
-import { computeEvalReadScopeOrgIds } from '@/lib/eval-authz';
-import { getEffectiveEvalRole, getDescendantOrgIds } from '@/lib/approval-filters';
+import { computeEvalReadScopeOrgIds, evalOwnerOrgId, isPlainDocId } from '@/lib/eval-authz';
+import { getEffectiveEvalRole, getDescendantOrgIds, isLeaderUnset } from '@/lib/approval-filters';
 import { isEvalUnitOrg, nearestEvalUnitId } from '@/lib/org-eval';
 import type { Organization } from '@/types';
 
@@ -95,6 +100,12 @@ const EXEC_FIELDS = [
   'execGrade', 'execComment', 'execConfirmedBy', 'execConfirmedAt',
   'unitConfirmedBy', 'unitConfirmedAt', 'reviseComment', 'reviseBy', 'reviseAt',
 ] as const;
+/**
+ * 그중 '공개 + 최종 확정' 뒤에도 확정자가 아니면 주지 않는 필드 — 결과로 내려가는 것은 최종 등급·의견(execGrade·execComment)뿐이다.
+ * 수정요청 사유(reviseComment)는 확정 전에 임원끼리 주고받은 글인데 다시 확정해도 문서에 남으므로,
+ * 여기서 빼지 않으면 공개 뒤 팀장·본부장에게 함께 내려간다(2026-12-29). 확정자·확정 시각도 결과가 아니다.
+ */
+const EXEC_PRIVATE_FIELDS = EXEC_FIELDS.filter(k => k !== 'execGrade' && k !== 'execComment');
 /** 본부장 2차 의견 필드 — 2차 의견 작성자(본부장)·확정자가 아니면 주지 않는다(팀장에게 비노출) */
 const HQ_FIELDS = ['hqGrade', 'hqComment', 'hqReviewedBy', 'hqReviewedAt'] as const;
 
@@ -172,12 +183,32 @@ export async function POST(req: NextRequest) {
       return orgsCache;
     }
 
-    // 요청자와 문서의 관계 판정(문서별) — 화면의 권한 규칙과 동일하게 맞춘다.
+    // ── 자료 주인의 '지금 소속' (기록은 사람을 따라간다 — 2026-12-30 개발자 원칙) ──
+    //  한 사람 것만 필요하면 그 사용자 문서 한 건, 목록이면 사용자 전체를 한 번 읽는다. 계정이 없거나 비활성·소속 없음이면 null.
+    const ownerOrgCache = new Map<string, string | null>();
+    let allOwnersLoaded = false;
+    async function loadAllOwners(): Promise<void> {
+      if (allOwnersLoaded) return;
+      const snap = await db.collection('users').get();
+      snap.docs.forEach(d => ownerOrgCache.set(d.id, evalOwnerOrgId(d.data())));
+      allOwnersLoaded = true;
+    }
+    async function ownerOrgOf(userId: unknown): Promise<string | null> {
+      if (!isPlainDocId(userId)) return null;
+      if (!ownerOrgCache.has(userId)) {
+        if (allOwnersLoaded) return null;   // 전체를 읽었는데 없으면 계정이 없는 것이다
+        const snap = await db.collection('users').doc(userId).get();
+        ownerOrgCache.set(userId, snap.exists ? evalOwnerOrgId(snap.data()) : null);
+      }
+      return ownerOrgCache.get(userId) ?? null;
+    }
+
+    // 요청자와 문서의 관계 판정(문서별) — 화면의 권한 규칙과 동일하게 맞춘다. 조직은 '문서 주인의 지금 소속'을 넣는다.
     //  · confirms   : 그 문서(소속 평가 단위)의 등급 배정·확정자인가 — 평가등급확정 화면의 SOLE/UNIT/FINAL 과 같은 규칙
     //                 (평가 단위 리더, 또는 단위 위쪽에서 가장 가까운 임원 리더). 임원 역할이라도
     //                 평가 단위 아래의 본부장·부공장장·차순위 임원은 해당하지 않는다(§6-1).
     //  · reviewsAsHq: 그 문서의 2차(본부장) 의견 작성자인가 — 팀원평가 화면의 본부장 판별과 같은 규칙
-    interface ViewerCtx { confirms(orgId?: string): boolean; reviewsAsHq(orgId?: string): boolean }
+    interface ViewerCtx { confirms(orgId?: string | null): boolean; reviewsAsHq(orgId?: string | null): boolean }
     let viewerCtx: ViewerCtx | null = null;
     async function getViewerCtx(): Promise<ViewerCtx> {
       if (viewerCtx) return viewerCtx;
@@ -220,28 +251,31 @@ export async function POST(req: NextRequest) {
           if (leadsAncestor && (await higherExecOf(unit)) === uid) confirmUnits.add(unit.id);
         }
       }
-      // 관여 단위가 하나도 없는 최상위 임원 — 확정 화면이 본인 소속 평가 단위를 맡기는 것과 동일
+      // 관여 단위가 하나도 없는 최상위 임원 — 확정 화면이 본인 소속 평가 단위를 맡기는 것과 동일(책임자 미지정 보정).
+      //  본인 소속 조직이 곧 평가 단위이고 그 책임자가 비어 있을 때만 — 다른 사람이 책임자인 단위, 소속 조직 위쪽의 단위를
+      //  소속만으로 맡지 않는다(lib/eval-write-authz.ts 와 같은 기준).
       if (confirmUnits.size === 0 && requester.orgId
         && getEffectiveEvalRole(uid, requester.role, requester.orgId, allOrgs) === 'EXEC_TOP') {
         const fb = nearestEvalUnitId(requester.orgId, activeOrgs);
-        if (fb) confirmUnits.add(fb);
+        if (fb && fb === requester.orgId && isLeaderUnset(byId.get(fb))) confirmUnits.add(fb);
       }
       const unitOfOrg = new Map<string, string | null>();
-      function confirms(orgId?: string): boolean {
+      function confirms(orgId?: string | null): boolean {
         if (!orgId || confirmUnits.size === 0) return false;
         if (!unitOfOrg.has(orgId)) unitOfOrg.set(orgId, nearestEvalUnitId(orgId, allOrgs));
         const unit = unitOfOrg.get(orgId);
         return !!unit && confirmUnits.has(unit);
       }
 
-      // 본부장 판별: 본부(HEADQUARTERS) 리더, 또는 리더 미지정 환경에서 본부 소속 임원·팀장
+      // 본부장 판별: 본부(HEADQUARTERS) 리더, 또는 책임자가 비어 있는 본부에 소속된 임원·팀장(책임자 미지정 보정)
       const ledHq = allOrgs.filter(o => o.leaderId === uid && o.type === 'HEADQUARTERS');
       const home = requester.orgId ? allOrgs.find(o => o.id === requester.orgId) : undefined;
       const hqRoots = ledHq.length > 0
         ? ledHq
-        : (home?.type === 'HEADQUARTERS' && (requester.role === 'EXECUTIVE' || requester.role === 'TEAM_LEAD')) ? [home] : [];
+        : (home?.type === 'HEADQUARTERS' && isLeaderUnset(home)
+            && (requester.role === 'EXECUTIVE' || requester.role === 'TEAM_LEAD')) ? [home] : [];
       const hqScope = new Set(hqRoots.flatMap(o => getDescendantOrgIds(o.id, allOrgs)));
-      function reviewsAsHq(orgId?: string): boolean {
+      function reviewsAsHq(orgId?: string | null): boolean {
         return !!orgId && hqScope.has(orgId);
       }
 
@@ -254,21 +288,26 @@ export async function POST(req: NextRequest) {
     //  · 그 문서의 확정자 — 전부 제공(배정·확정 업무)
     //  · 그 외 평가자(팀장·본부장·차순위 임원)
     //      - 임원 배정/확정 정보는 '공개 + 최종 확정' 후에만 (§6-1: 확정 등급·배정 현황은 팀원·팀장·본부장에게 비노출)
+    //        공개 뒤에도 최종 등급·의견만 — 확정자·수정요청 사유는 주지 않는다
     //      - 본부장 2차 의견은 2차 의견 작성자 본인 범위에서만(팀장에게는 주지 않는다)
     //    상태(status)와 본인이 쓴 의견은 유지.
+    //  확정자·2차 의견 작성자 판정도 '문서 주인의 지금 소속'으로 한다 — 옮겨 온 사람의 문서는 지금 그 사람을 평가하는 자리의 사람이 받는다.
     async function protectSelf(list: any[]): Promise<any[]> {
       if (allAccess || list.length === 0) return list;
       const pub = await isPublished();
       if (list.every(e => e.userId === uid)) return list.map(e => maskForSelf(e, pub));
       const ctx = await getViewerCtx();
-      return list.map(e => {
-        if (e.userId === uid) return maskForSelf(e, pub);
-        if (ctx.confirms(e.organizationId)) return e;
+      const result: typeof list = [];
+      for (const e of list) {
+        if (e.userId === uid) { result.push(maskForSelf(e, pub)); continue; }
+        const ownerOrg = await ownerOrgOf(e.userId);
+        if (ctx.confirms(ownerOrg)) { result.push(e); continue; }
         let out = e;
-        if (!(pub && isFinalEval(e))) out = omitFields(out, EXEC_FIELDS);
-        if (!(ctx.reviewsAsHq(e.organizationId) || e.hqReviewedBy === uid)) out = omitFields(out, HQ_FIELDS);
-        return out;
-      });
+        out = omitFields(out, pub && isFinalEval(e) ? EXEC_PRIVATE_FIELDS : EXEC_FIELDS);
+        if (!(ctx.reviewsAsHq(ownerOrg) || e.hqReviewedBy === uid)) out = omitFields(out, HQ_FIELDS);
+        result.push(out);
+      }
+      return result;
     }
     // 조직 스코프는 필요할 때만 계산 (allAccess 면 불필요)
     let scope: Set<string> | null = null;
@@ -288,11 +327,12 @@ export async function POST(req: NextRequest) {
         .where('cycleYear', '==', year)
         .get();
       const docs = snap.docs.map(d => serializeEval(d.id, d.data()));
-      // 권한: 본인 OR HR/CEO OR 대상 평가의 조직이 내 스코프 내
+      // 권한: 본인 OR HR/CEO OR 그 사람의 '지금 소속'이 내 스코프 내(문서에 적힌 소속이 아니다)
       if (allAccess) return NextResponse.json({ evals: docs });
       if (targetUserId === uid) return NextResponse.json({ evals: await protectSelf(docs) });
       const s = await getScope();
-      const allowed = docs.filter(e => s.has(e.organizationId));
+      const ownerOrg = s.size > 0 ? await ownerOrgOf(targetUserId) : null;
+      const allowed = ownerOrg && s.has(ownerOrg) ? docs : [];
       return NextResponse.json({ evals: await protectSelf(allowed) });
     }
 
@@ -303,11 +343,22 @@ export async function POST(req: NextRequest) {
         const s = await getScope();
         if (!s.has(orgId)) return NextResponse.json({ evals: [] });
       }
-      const snap = await db.collection(COLLECTION)
-        .where('organizationId', '==', orgId)
-        .where('cycleYear', '==', year)
-        .get();
-      const evals = snap.docs.map(d => serializeEval(d.id, d.data()));
+      // 그 조직에 '지금 소속된 사람들'의 그 해 문서 — 문서에 적힌 소속으로 고르지 않는다.
+      //  (옮겨 온 사람의 문서는 옛 조직이 적혀 있어도 들어오고, 떠난 사람의 문서는 이 조직이 적혀 있어도 빠진다)
+      //  전체 열람자가 아니면 재직 중인 사람만 — 퇴사(비활성)한 사람의 문서는 책임자 라인에 내려주지 않는다.
+      const [memberSnap, yearSnap] = await Promise.all([
+        db.collection('users').where('organizationId', '==', orgId).get(),
+        db.collection(COLLECTION).where('cycleYear', '==', year).get(),
+      ]);
+      const memberIds = new Set<string>();
+      memberSnap.docs.forEach(d => {
+        const ownerOrg = evalOwnerOrgId(d.data());
+        ownerOrgCache.set(d.id, ownerOrg);
+        if (allAccess || ownerOrg === orgId) memberIds.add(d.id);
+      });
+      const evals = yearSnap.docs
+        .filter(d => memberIds.has(d.data().userId))
+        .map(d => serializeEval(d.id, d.data()));
       return NextResponse.json({ evals: await protectSelf(evals) });
     }
 
@@ -315,9 +366,14 @@ export async function POST(req: NextRequest) {
       const snap = await db.collection(COLLECTION).where('cycleYear', '==', year).get();
       const all = snap.docs.map(d => serializeEval(d.id, d.data()));
       if (allAccess) return NextResponse.json({ evals: all });
-      // 비-HR/CEO: 본인 스코프 조직 + 본인 평가만
+      // 비-HR/CEO: 본인 평가 + '지금 소속'이 내 스코프 안인 사람의 평가만
       const s = await getScope();
-      const evals = all.filter(e => e.userId === uid || s.has(e.organizationId));
+      if (s.size > 0) await loadAllOwners();
+      const inScope = (userId: unknown): boolean => {
+        const ownerOrg = isPlainDocId(userId) ? ownerOrgCache.get(userId) : null;
+        return !!ownerOrg && s.has(ownerOrg);
+      };
+      const evals = all.filter(e => e.userId === uid || inScope(e.userId));
       return NextResponse.json({ evals: await protectSelf(evals) });
     }
 

@@ -11,12 +11,20 @@ export const dynamic = 'force-dynamic';
  * body.op:
  *   recomputeUser        { userId }                  사용자 평가 문서 4종의 열람 목록 재계산
  *   recomputeOrgTree     { orgId }                   조직과 산하 조직 소속 전원 재계산
- *   migrateYear          { userId, newOrgId, year }  당해년도 평가 문서를 새 조직으로 이전
+ *   migrateYear          { userId, newOrgId, year }  진행 중인 연도의 평가 문서(와 그 해 근태현황)를 그 사람의 '현재 소속 조직'으로 이전
+ *                                                    (newOrgId 는 현재 소속과 같아야 한다 · 감사 로그 EVAL_ORG_MOVE)
  *   seed                 { year }                    평가 대상자 등록(없는 사람만 미시작 문서 생성)
  *   selfEvalEditPending  { userId, year }            자기평가 수정요청이 아직 대기 중인지(true/false 만)
  *   resolveSelfEvalEdit  { userId, year, approve }   자기평가 수정요청 허가/거절(대기 중일 때만 처리)
  *   orgRefCounts         { orgId }                   조직을 참조하는 문서 수(조직 삭제 시 보관/삭제 판단용)
  * 응답에는 건수·상태만 담는다(평가 내용·등급 없음).
+ *
+ * ⚠️ migrateYear 는 평가 문서에 적힌 소속(organizationId)을 바꾼다.
+ *    (1) 옮길 곳은 그 사람의 현재 소속뿐이고 (2) 진행 중인 연도(활성 연도이면서 확정되지 않은 연도)만 되며
+ *    (3) 실제로 소속이 바뀐 문서가 있으면 같은 묶음 쓰기로 감사 로그를 남긴다(2026-12-29).
+ *    2026-12-30 부터 평가 자료의 열람·평가는 문서에 적힌 소속이 아니라 **사람의 현재 소속**으로 판정한다(기록은 사람을 따라간다 —
+ *    lib/eval-authz.ts evalOwnerOrgId · api/evaluation/*). 그래서 이 이전은 누가 읽는지를 바꾸지 않고 '소속 표시'만 맞춘다
+ *    — 사용자 관리에서 소속을 바꾸면 묻지 않고 항상 부른다. 위의 (1)~(3) 제한은 그대로 둔다(표시가 아무 조직·아무 연도로 옮겨지지 않게).
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -35,7 +43,7 @@ function getAdminApp() {
 const EVAL_COLLECTIONS = ['individualEvaluations', 'selfEvaluations', 'yearEndEvals', 'mentoringForms'] as const;
 
 interface Caches {
-  orgs: Map<string, { parentId: string | null; leaderId: string | null }>;
+  orgs: Map<string, { name: string; parentId: string | null; leaderId: string | null }>;
   leadersByOrg: Map<string, string[]>;
   users: Map<string, any>;
 }
@@ -43,7 +51,10 @@ interface Caches {
 async function loadCaches(db: Firestore): Promise<Caches> {
   const [orgSnap, userSnap] = await Promise.all([db.collection('organizations').get(), db.collection('users').get()]);
   const orgs: Caches['orgs'] = new Map();
-  orgSnap.docs.forEach(d => { const o = d.data(); orgs.set(d.id, { parentId: o.parentId ?? null, leaderId: o.leaderId ?? null }); });
+  orgSnap.docs.forEach(d => {
+    const o = d.data();
+    orgs.set(d.id, { name: typeof o.name === 'string' ? o.name : '', parentId: o.parentId ?? null, leaderId: o.leaderId ?? null });
+  });
   const leadersByOrg: Caches['leadersByOrg'] = new Map();
   const users: Caches['users'] = new Map();
   userSnap.docs.forEach(d => {
@@ -144,15 +155,60 @@ export async function POST(req: NextRequest) {
       const userId = str(body.userId); const newOrgId = str(body.newOrgId); const year = yearOf(body.year);
       if (!userId || !newOrgId || year === null) return NextResponse.json({ error: 'bad request' }, { status: 400 });
       const c = await loadCaches(db);
-      if (!c.users.has(userId) || !c.orgs.has(newOrgId)) return NextResponse.json({ error: 'not found' }, { status: 404 });
+      const target = c.users.get(userId);
+      if (!target || !c.orgs.has(newOrgId)) return NextResponse.json({ error: 'not found' }, { status: 404 });
+      // (1) 옮길 곳은 그 사람의 현재 소속뿐 — 소속을 바꾼 뒤 그 조직으로 평가 문서를 따라가게 하는 용도로만 쓴다
+      if (target.organizationId !== newOrgId) {
+        return NextResponse.json({ error: '평가 자료는 그 사람의 현재 소속 조직으로만 이전할 수 있습니다.' }, { status: 409 });
+      }
+      // (2) 진행 중인 연도만 — 지난 연도·확정된 연도의 문서는 작성 시점 조직을 보존한다
+      const settings = (await db.collection('systemSettings').doc('global').get()).data() ?? {};
+      const activeYear: number = typeof settings.activeYear === 'number' ? settings.activeYear : new Date().getFullYear();
+      const lockedYears: unknown[] = Array.isArray(settings.lockedYears) ? settings.lockedYears : [];
+      if (year !== activeYear || lockedYears.includes(year)) {
+        return NextResponse.json({ error: '평가 자료 이전은 진행 중인 연도에서만 할 수 있습니다.' }, { status: 409 });
+      }
       const patch = { organizationId: newOrgId, viewableBy: computeViewableBy(userId, newOrgId, c), updatedAt: FieldValue.serverTimestamp() };
-      const updates: { ref: DocumentReference; data: Record<string, unknown> }[] = [];
+      const refs: DocumentReference[] = [];
+      const movedFrom = new Set<string>();   // 실제로 소속이 바뀌는 문서의 이전 소속
+      let moved = 0;                         // 실제로 소속이 바뀌는 문서 수 — 감사 로그에는 이 수를 적는다(이미 그 소속인 문서는 세지 않는다)
+      const take = (ref: DocumentReference, data: FirebaseFirestore.DocumentData | undefined) => {
+        refs.push(ref);
+        const prev = typeof data?.organizationId === 'string' ? data.organizationId : '';
+        if (prev !== newOrgId) { movedFrom.add(prev); moved += 1; }
+      };
       const ieSnap = await db.collection('individualEvaluations').where('userId', '==', userId).where('cycleYear', '==', year).get();
-      ieSnap.docs.forEach(d => updates.push({ ref: d.ref, data: patch }));
+      ieSnap.docs.forEach(d => take(d.ref, d.data()));
       const formSnaps = await db.getAll(...['selfEvaluations', 'mentoringForms', 'yearEndEvals'].map(col => db.collection(col).doc(`${userId}_${year}`)));
-      formSnaps.forEach(s => { if (s.exists) updates.push({ ref: s.ref, data: patch }); });
-      await commitUpdates(db, updates);
-      return NextResponse.json({ updated: updates.length });
+      formSnaps.forEach(s => { if (s.exists) take(s.ref, s.data()); });
+      // 근태현황(그 해 지각·결근 횟수)도 평가 참고 자료라 같은 범위로 읽힌다(api/evaluation/attendance) — 소속이 다를 때만 함께 옮긴다.
+      //  횟수·입력한 사람·입력 시각은 그대로 두고 소속만 바꾼다(열람 목록 viewableBy 는 근태에 쓰지 않는다).
+      const attSnap = await db.collection('attendances').doc(`${userId}_${year}`).get();
+      const attData = attSnap.exists ? attSnap.data() : undefined;
+      const attPrev = typeof attData?.organizationId === 'string' ? attData.organizationId : '';
+      const attMoves = attSnap.exists && attPrev !== newOrgId;
+      if (attMoves) { movedFrom.add(attPrev); moved += 1; }
+      // 고쳐 쓰는 문서 수(응답의 updated) — 평가 문서는 이미 그 소속이어도 열람 목록을 새로 맞추므로 모두 센다(종전과 같다)
+      const total = refs.length + (attMoves ? 1 : 0);
+      if (total === 0) return NextResponse.json({ updated: 0 });
+      // (3) 문서 수정과 감사 로그를 한 묶음으로 — 로그 없이 옮겨지는 일이 없게 한다(한 사람·한 해의 문서는 몇 건뿐이라 한 묶음에 든다)
+      const batch = db.batch();
+      refs.forEach(ref => batch.update(ref, patch));
+      if (attMoves) batch.update(attSnap.ref, { organizationId: newOrgId });
+      if (movedFrom.size > 0) {
+        const orgName = (id: string) => (id ? (c.orgs.get(id)?.name || id) : '(소속 없음)');
+        batch.set(db.collection('auditLogs').doc(), {
+          action: 'EVAL_ORG_MOVE',
+          actorId: uid,
+          actorName: typeof me.name === 'string' && me.name ? me.name : uid,
+          targetId: userId,
+          targetName: typeof target.name === 'string' ? target.name : '',
+          details: `${year}년 평가 자료 ${moved}건${attMoves ? '(근태현황 1건 포함)' : ''} 소속 이전: ${[...movedFrom].map(orgName).join(', ')} → ${orgName(newOrgId)}`,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      return NextResponse.json({ updated: total });
     }
 
     if (op === 'seed') {

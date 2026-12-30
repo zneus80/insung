@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { getActiveOrganizations, createOrganization, updateOrganization, deleteOrganization, getAllUsers, countOrgReferences, abandonGoalsForOrg, createAuditLog } from '@/lib/firestore';
 import { anySimpleEvalOrg, canFlagSimpleEval, simpleEvalRoot, simpleEvalSectionWeights, SIMPLE_EVAL_DEFAULT_WEIGHTS } from '@/lib/simple-eval';
 import { getSimpleEvalLockInfo } from '@/lib/simple-eval-client';
+import { isCeoWriter } from '@/lib/ceo-viewer';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import Header from '@/components/layout/Header';
@@ -180,6 +181,17 @@ function OrganizationsContent() {
   async function handleSave() {
     if (activeYearLocked) { toast.error(`${activeYear}년은 확정된 연도입니다. 확정 해제 후 조직을 변경하세요.`); return; }
     if (!form.name) { toast.error('조직명을 입력하세요.'); return; }
+    // HR 관리자(HR 마스터·최고관리자 아님)는 본인을 책임자로 지정하거나 본인 소속 조직의 책임자를 바꿀 수 없다
+    //  (2026-12-29, 보안 규칙 organizations 와 같은 기준 — 평가 열람·작성 범위가 '책임자인 조직'으로 정해지므로 HR 마스터·최고관리자가 한다).
+    //  규칙이 거절하기 전에 이유를 알려 준다(아래의 목표 포기 처리 같은 앞 단계가 먼저 실행되지 않게).
+    if (userProfile && !(userProfile.isHrMaster || isCeoWriter(userProfile))) {
+      const prevLeader = editing?.leaderId || null;
+      const nextLeader = form.leaderId || null;
+      if (nextLeader !== prevLeader && (nextLeader === userProfile.id || (!!editing && editing.id === userProfile.organizationId))) {
+        toast.error('본인을 책임자로 지정하거나 본인 소속 조직의 책임자를 바꾸는 것은 HR 마스터·최고관리자만 할 수 있습니다.');
+        return;
+      }
+    }
     // 간편평가 — 상위 조직이 지정되어 있으면 이 조직의 값은 건드리지 않는다(상위 지정을 따른다)
     const simpleInherited = !!simpleEvalRoot(form.parentId, orgs);
     const wasSimple = editing?.isSimpleEval === true;

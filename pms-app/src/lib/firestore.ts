@@ -196,6 +196,16 @@ export async function getAllUsers(opts?: { includeHidden?: boolean }): Promise<U
   return all;
 }
 
+/**
+ * 사용자 전체를 한 번 읽어 화면용 목록과 원본을 함께 돌려준다.
+ *  · users — getAllUsers() 와 같다(표시범위 잠금이 켜져 있으면 대상 인원을 뺀 목록). 화면에는 이 목록만 낸다.
+ *  · raw   — 가려진 계정까지 든 원본. 서버와 같은 자료로 계산해야 하는 권한 판정에만 쓰고, 이름 등은 화면에 내지 않는다.
+ */
+export async function getAllUsersWithRaw(): Promise<{ users: User[]; raw: User[] }> {
+  const raw = await getAllUsers({ includeHidden: true });
+  return { users: (await isViewScopeLocked()) ? raw.filter(u => !u.viewTag) : raw, raw };
+}
+
 /** 표시범위 잠금 ON 시 숨겨야 하는 대상 인원 이름 목록(알림 제목·본문 텍스트 필터용). 꺼져 있으면 빈 배열. */
 let _hiddenNamesCache: { at: number; names: string[] } | null = null;
 export async function getHiddenUserNames(): Promise<string[]> {
@@ -957,9 +967,9 @@ export async function upsertSelfEvaluation(
   //  2) 기존 doc 의 organizationId (다년도 — 작성 시점 조직 보존)
   //  3) 본인 현재 조직 (최초 신규 작성)
   //
-  // 평가 조직은 '개인평가 문서(IE)'가 기준이다. 조직 이동 때 HR 이 "평가는 기존 조직 기준 유지"를 고르면
-  // IE 는 이전 조직에 남는데, 예전에는 자기평가를 저장할 때마다 현재 소속으로 덮어써서
-  // 자기평가와 개인평가의 조직(=열람 대상)이 서로 달라졌다. → 이미 정해진 조직이 있으면 저장으로 바꾸지 않는다.
+  // 문서에 적는 소속 표시는 '개인평가 문서(IE)'에 맞춘다 — 자기평가와 개인평가의 표시가 서로 달라지지 않게,
+  // 이미 정해진 표시가 있으면 저장으로 바꾸지 않는다(소속을 옮기면 사용자 관리가 그 해 문서의 표시를 함께 옮긴다).
+  // ※ 누가 이 문서를 보는지는 이 표시가 아니라 사람의 현재 소속으로 정한다(2026-12-30 — api/evaluation/forms).
   //  1) 당해 IE 의 organizationId  2) 기존 자기평가 doc 의 organizationId
   //  3) 호출 측이 넘긴 organizationId(최초 작성)  4) 본인 현재 조직
   const existingData = existing.exists() ? existing.data() : null;
@@ -1359,9 +1369,12 @@ export async function seedIndividualEvaluations(year: number): Promise<{ created
 
 /**
  * 사용자 조직 이동 시 당해년도 평가 doc 의 organizationId 이전 (Q3).
- * IE / selfEvaluations / mentoringForms 중 cycleYear === year 인 것만 새 조직으로 갱신.
+ * IE / selfEvaluations / mentoringForms / yearEndEvals(와 그 해 근태현황) 중 cycleYear === year 인 것만 새 조직으로 갱신.
  * (다년도 과거 데이터는 작성 시점 조직 보존 — 손대지 않음)
  * 반환: 갱신 건수.
+ *
+ * 2026-12-30: 사용자 관리에서 소속을 바꾸면 묻지 않고 항상 부른다. 누가 보고 평가하는지는 문서에 적힌 소속이 아니라
+ * 사람의 현재 소속으로 판정하므로(기록은 사람을 따라간다 — api/evaluation/*), 이 이전은 '소속 표시'를 맞춰 두는 일이다.
  */
 export async function migrateCurrentYearEvalOrg(userId: string, newOrgId: string, year: number): Promise<{ updated: number }> {
   return callEvalMaintenance<{ updated: number }>({ op: 'migrateYear', userId, newOrgId, year });
@@ -2239,32 +2252,40 @@ function attendanceDocId(userId: string, year: number): string {
   return `${userId}_${year}`;
 }
 
-/** 특정 연도의 모든 근태현황 조회 */
-export async function getAttendancesByYear(year: number): Promise<Attendance[]> {
-  const snap = await getDocs(query(collection(db, COLLECTIONS.ATTENDANCES), where('year', '==', year)));
-  return snap.docs.map(d => {
-    const data = d.data();
-    return {
-      ...data,
-      id: d.id,
-      updatedAt: fromTimestamp(data.updatedAt) ?? new Date(),
-    } as Attendance;
+/**
+ * 근태현황 읽기 — 서버(/api/evaluation/attendance)가 요청자를 확인한 뒤 볼 수 있는 것만 내려준다(2026-12-30).
+ *  볼 수 있는 사람: 본인 · HR(관리자·마스터) · 최고관리자 · 그 근태의 소속 조직 평가 자료를 읽는 평가자(자기평가·육성면담서와 같은 범위).
+ *  보안 규칙은 본인·HR·최고관리자만 직접 읽게 잠겨 있어(firestore.rules attendances) 평가자는 이 경로로만 받는다.
+ */
+async function proxyReadAttendances(body: { year: number; userId?: string }): Promise<Attendance[]> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) throw new Error('로그인이 필요합니다.');
+  const idToken = await fbUser.getIdToken();
+  const res = await fetch('/api/evaluation/attendance', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error ?? '근태현황 조회 실패');
+  return ((data.docs ?? []) as Array<Record<string, unknown>>).map(d => ({
+    ...d,
+    updatedAt: reviveDate(d.updatedAt) ?? new Date(),
+  }) as Attendance);
+}
+
+/** 특정 연도의 근태현황 — 요청자가 볼 수 있는 것 전부(HR·최고관리자는 전원, 평가자는 평가 범위, 그 밖에는 본인 것) */
+export async function getAttendancesByYear(year: number): Promise<Attendance[]> {
+  return proxyReadAttendances({ year });
 }
 
 /**
- * 한 사람의 그 해 근태현황 한 건(없으면 null).
+ * 한 사람의 그 해 근태현황 한 건(없거나 볼 수 없으면 null).
  * 간편평가 평가 화면처럼 한 사람 것만 볼 때 쓴다 — 그 해 전체 목록을 내려받지 않는다.
  */
 export async function getAttendance(userId: string, year: number): Promise<Attendance | null> {
-  const snap = await getDoc(doc(db, COLLECTIONS.ATTENDANCES, attendanceDocId(userId, year)));
-  if (!snap.exists()) return null;
-  const data = snap.data();
-  return {
-    ...data,
-    id: snap.id,
-    updatedAt: fromTimestamp(data.updatedAt) ?? new Date(),
-  } as Attendance;
+  const list = await proxyReadAttendances({ year, userId });
+  return list[0] ?? null;
 }
 
 /** 근태현황 저장(연도별 1건, 덮어쓰기) */

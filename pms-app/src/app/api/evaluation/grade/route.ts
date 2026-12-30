@@ -13,6 +13,7 @@ export const dynamic = 'force-dynamic';
  * body: { op, year, ... } — year 는 현재 평가 연도(활성 연도)여야 하고 확정(잠금)된 연도가 아니어야 한다.
  *   opinion         { userId, grade, comment, kind? }  1차(팀장)·2차(본부장) 의견 제출·수정
  *   withdrawOpinion { userId, kind? }                  의견 회수
+ *                   (수정·회수는 그 의견을 쓴 사람만 — 쓴 사람이 이 대상자의 평가 권한을 잃었으면 지금의 자격자가 이어받는다)
  *   assign          { userId, grade, comment }         등급 배정(평가 단위 확정자, 확정 전까지 수정 가능)
  *   unassign        { userId }                         등급 배정 해제(확정 전까지 — 가득 찬 등급의 자리를 비워 맞바꿀 수 있게 한다)
  *   unitConfirm     { unitId, role? }                  평가완료(단독) / 본부 확정(1차) / 최종 확정(2차)
@@ -29,10 +30,9 @@ import {
 } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import {
-  buildEvalWriteCtx, isFinalStatus, isUnitConfirmed,
+  buildEvalWriteCtx, isFinalStatus, isUnitConfirmed, unitConfirmBinds, opinionAuthorHolds,
   type EvalPerson, type OpinionKind,
 } from '@/lib/eval-write-authz';
-import { computeEvalReadScopeOrgIds } from '@/lib/eval-authz';
 import { evalExclusionReason, evalExclusionText } from '@/lib/eval-exclusion';
 import type { Organization } from '@/types';
 
@@ -133,10 +133,10 @@ export async function POST(req: NextRequest) {
     const allOrgs = orgSnap.docs.map(d => ({ id: d.id, ...d.data() })) as Organization[];
     const orgById = new Map(allOrgs.map(o => [o.id, o]));
     const ctx = buildEvalWriteCtx(actor, allOrgs, people);
-    // 내가 조회할 수 있는 평가 문서의 조직 범위(읽기 프록시와 동일). 범위 밖 조직으로 남아 있는 문서는 화면에 보이지 않으므로 쓰지도 않는다.
-    const readScope = new Set(computeEvalReadScopeOrgIds(uid, actor.role, actor.organizationId ?? undefined, allOrgs));
-    const visible = (e: DocumentData | null): boolean => !e || !e.organizationId || readScope.has(e.organizationId);
-    const ORG_MISMATCH = '평가 문서의 조직이 대상자의 현재 소속과 다릅니다. HR 담당자에게 문의해 주세요.';
+    // 평가 권한은 대상자의 '지금 소속'으로 정한다(ctx). 평가 문서는 사람을 따라간다(2026-12-30 개발자 원칙) —
+    //  문서에 적힌 소속(organizationId)이 옛 조직으로 남아 있어도 지금 그 사람을 평가하는 자리의 사람이 이어서 쓴다.
+    //  (종전에는 문서에 적힌 소속이 요청자의 조회 범위 밖이면 "평가 문서의 조직이 대상자의 현재 소속과 다릅니다"로 거절해서,
+    //   소속을 옮기며 '평가 자료 소속 이전'을 하지 않은 사람은 새 팀장도 옛 팀장도 평가하지 못했다.)
 
     // 열람 목록(viewableBy) — 본인 + 소속 조직에서 루트까지 각 조직의 책임자·소속 팀장/임원 (lib/firestore.ts computeViewableBy 와 동일 규칙)
     const leadersByOrg = new Map<string, string[]>();
@@ -185,9 +185,11 @@ export async function POST(req: NextRequest) {
     function writeIe(tx: Transaction, slot: IeSlot, target: EvalPerson, patch: Record<string, unknown>) {
       const now = FieldValue.serverTimestamp();
       if (slot.data) {
-        const orgId: string | null = slot.data.organizationId || target.organizationId || null;
+        // 문서에 적힌 소속은 대상자의 '지금 소속'으로 맞춘다 — 이 경로는 진행 중인 연도에만 쓰고, 쓰는 사람은 지금 그 사람을 평가하는 자리에 있다.
+        //  (소속이 비어 있던 문서 보강 + 옛 조직으로 남아 있던 문서 정리. 대상자의 소속이 비어 있으면 적혀 있던 값을 그대로 둔다)
+        const orgId: string | null = target.organizationId || slot.data.organizationId || null;
         const extra: Record<string, unknown> = { updatedAt: now };
-        if (!slot.data.organizationId && orgId) extra.organizationId = orgId;   // 조직이 비어 있던 문서 보강(있으면 바꾸지 않는다)
+        if (orgId && slot.data.organizationId !== orgId) extra.organizationId = orgId;
         if (orgId) extra.viewableBy = viewersOf(target.id, orgId);
         tx.update(slot.ref, { ...patch, ...extra });
       } else {
@@ -222,6 +224,9 @@ export async function POST(req: NextRequest) {
       ]);
       return se.data()?.status === 'SUBMITTED' && mf.data()?.status === 'SUBMITTED';
     }
+    /** 감사 로그 덧말 — 단독 확정 단위에 남아 있던 본부 확정 표식을 확정자가 넘겨받아 고친 경우(lib/eval-write-authz.ts unitConfirmBinds) */
+    const carriedNote = (e: DocumentData | null): string =>
+      isUnitConfirmed(e) ? ' (본부 확정 표식이 남아 있던 평가 — 단독 확정 단위라 지금의 확정자가 다시 정함)' : '';
     function parseGrade(v: unknown): Grade | null {
       return typeof v === 'string' && (GRADES as readonly string[]).includes(v) ? (v as Grade) : null;
     }
@@ -273,6 +278,32 @@ export async function POST(req: NextRequest) {
         if (!ctx.isHqHead && e.status === 'HQ_REVIEWED') return '상위 검토가 진행되어 의견을 수정·회수할 수 없습니다.';
         return null;
       };
+      // ── 추천(의견)은 쓴 사람의 것이다 (2026-12-30 개발자 결정) ──
+      //  같은 대상자의 같은 칸을 쓸 수 있는 평가자가 둘 이상일 수 있다(차순위 임원과 팀장, 본부가 아닌 상위 조직의 책임자와 그 아래 팀의 팀장 등).
+      //  종전에는 자격만 확인해서, 한 사람이 쓴 추천을 다른 자격자가 덮어쓰거나 회수할 수 있었고 의견 글만 바꾸면 기록도 남지 않았다.
+      //  · 다른 사람이 써 둔 추천은 그 사람이 지금도 이 대상자의 같은 칸을 쓸 수 있는 동안에는 수정·회수할 수 없다.
+      //  · 쓴 사람이 자리를 옮기거나 비활성화·삭제되어 더는 쓸 수 없게 됐으면 지금의 자격자가 이어받는다(감사 로그에 남긴다).
+      //  쓴 사람의 자격은 요청자와 같은 판정(lib/eval-write-authz.ts)·같은 자료(이 요청이 읽은 사용자·조직)로 본다.
+      //  (표시범위 잠금으로 명단에서 빠진 계정도 평가자로서는 그대로 쓸 수 있으므로, 작성자는 숨김 여부와 무관하게 사용자 문서로 판정한다)
+      //  '더는 쓸 수 없다'는 평가 권한이 아예 없다는 뜻이 아니다 — 팀장이 본부장이 되어 같은 대상자의 2차 의견·확정을 맡게 된 경우도
+      //  1차 추천 칸은 새 팀장이 이어받는다. 그래서 기록 문구는 '지금 이 추천을 쓸 자격이 없음'이다.
+      const gradeField = kind === 'HQ' ? 'hqGrade' : 'leadGrade';
+      type OtherAuthor = { blocked: string } | { takeover: string };
+      const otherAuthorOf = (e: DocumentData | null): OtherAuthor | null => {
+        const raw = kind === 'HQ' ? e?.hqReviewedBy : e?.leadSubmittedBy;
+        const authorId = typeof raw === 'string' ? raw : '';
+        if (!authorId || authorId === uid) return null;
+        const a = userSnap.docs.find(d => d.id === authorId)?.data();
+        const name = typeof a?.name === 'string' ? a.name : '';
+        const holds = opinionAuthorHolds(a && a.isActive !== false ? toPerson(authorId, a) : null, target, kind, allOrgs, people);
+        if (holds) {
+          // 거절 문구는 요청자의 화면에 뜬다 — 표시범위 잠금으로 가려진 계정의 이름은 넣지 않는다(화면도 '다른 평가자'로만 보여 준다)
+          const shown = name && !(hideTagged && a?.viewTag) ? name : '다른 평가자';
+          return { blocked: `${shown}님이 작성한 추천입니다. 작성한 사람만 수정·회수할 수 있습니다.` };
+        }
+        // 이어받기 — 누구의 추천이었는지는 감사 로그(HR 기록)에 남긴다. 이름을 알 수 없으면(계정 삭제 등) 계정 id 를 남긴다.
+        return { takeover: name || `사용자 정보 없는 계정 ${authorId}` };
+      };
 
       if (op === 'opinion') {
         if (beforePeriod) return fail(409, '아직 평가기간이 아닙니다. 제출은 평가기간에만 할 수 있습니다.');
@@ -288,18 +319,23 @@ export async function POST(req: NextRequest) {
         const result = await db.runTransaction(async tx => {
           const slot = await findIe(tx, targetId);
           const e = slot.data;
-          if (!visible(e)) return refuse(409, ORG_MISMATCH);
           const locked = lockedReason(e);
           if (locked) return refuse(409, locked);
           if (kind === 'HQ' && !e?.leadSubmittedBy) return refuse(409, '팀장 의견 제출이 먼저 필요합니다.');
+          const other = otherAuthorOf(e);
+          if (other && 'blocked' in other) return refuse(409, other.blocked);
           const now = Timestamp.now();
-          const before = kind === 'HQ' ? e?.hqGrade : e?.leadGrade;
+          const before = e?.[gradeField];
+          const beforeComment = kind === 'HQ' ? e?.hqComment : e?.leadComment;
           writeIe(tx, slot, target, kind === 'HQ'
             ? { hqGrade: grade, hqComment: comment, hqReviewedBy: uid, hqReviewedAt: now, status: 'HQ_REVIEWED' }
             : { leadGrade: grade, leadComment: comment, leadSubmittedBy: uid, leadSubmittedAt: now, status: 'LEAD_REVIEWED' });
-          if (before !== grade) {
-            audit(tx, target.id, target.name ?? '', `${kind === 'HQ' ? 'hqGrade' : 'leadGrade'}: ${before ?? '∅'} → ${grade}`);
-          }
+          // 감사 로그 — 등급이 바뀐 것 · 등급은 그대로 두고 의견 글만 고친 것 · 다른 사람이 쓴 추천을 이어받은 것(의견 글 자체는 남기지 않는다)
+          const notes: string[] = [];
+          if (before !== grade) notes.push(`${gradeField}: ${before ?? '∅'} → ${grade}`);
+          else if ((typeof beforeComment === 'string' ? beforeComment : '') !== comment) notes.push(`${label} 의견 글 수정 (${gradeField}: ${grade} 유지)`);
+          if (other) notes.push(`작성자 변경: ${other.takeover} → ${actorName} (종전 작성자는 지금 이 추천을 쓸 자격이 없음)`);
+          if (notes.length > 0) audit(tx, target.id, target.name ?? '', notes.join(' · '));
           return {};
         });
         return done(result, { kind });
@@ -310,9 +346,12 @@ export async function POST(req: NextRequest) {
         const slot = await findIe(tx, targetId);
         const e = slot.data;
         if (!e) return refuse(409, '회수할 의견이 없습니다.');
-        if (!visible(e)) return refuse(409, ORG_MISMATCH);
         const locked = lockedReason(e);
         if (locked) return refuse(409, locked);
+        const other = otherAuthorOf(e);
+        if (other && 'blocked' in other) return refuse(409, other.blocked);
+        // 다른 사람이 쓴 의견을 이어받아 회수한 경우 — 누구의 의견이었는지 남긴다
+        const takeoverNote = other ? ` · 작성자 ${other.takeover}(지금 이 추천을 쓸 자격이 없음)의 의견을 ${actorName} 이(가) 회수` : '';
         const del = FieldValue.delete();
         if (kind === 'HQ') {
           if (!e.hqReviewedBy) return refuse(409, '회수할 의견이 없습니다.');
@@ -320,7 +359,7 @@ export async function POST(req: NextRequest) {
             status: e.leadSubmittedBy ? 'LEAD_REVIEWED' : 'SELF_SUBMITTED',
             hqGrade: del, hqComment: del, hqReviewedBy: del, hqReviewedAt: del,
           });
-          if (e.hqGrade) audit(tx, target.id, target.name ?? '', `${label} 의견 회수 (hqGrade: ${e.hqGrade} → ∅)`);
+          if (e.hqGrade || other) audit(tx, target.id, target.name ?? '', `${label} 의견 회수 (hqGrade: ${e.hqGrade ?? '∅'} → ∅)${takeoverNote}`);
         } else {
           if (!e.leadSubmittedBy) return refuse(409, '회수할 의견이 없습니다.');
           // 자기평가 제출 상태로 복귀 — 평가 대상자가 자기평가도 회수할 수 있게 한다
@@ -328,7 +367,7 @@ export async function POST(req: NextRequest) {
             status: 'SELF_SUBMITTED',
             leadGrade: del, leadComment: del, leadSubmittedBy: del, leadSubmittedAt: del,
           });
-          if (e.leadGrade) audit(tx, target.id, target.name ?? '', `${label} 의견 회수 (leadGrade: ${e.leadGrade} → ∅)`);
+          if (e.leadGrade || other) audit(tx, target.id, target.name ?? '', `${label} 의견 회수 (leadGrade: ${e.leadGrade ?? '∅'} → ∅)${takeoverNote}`);
         }
         return {};
       });
@@ -366,8 +405,9 @@ export async function POST(req: NextRequest) {
         let slot = all.get(targetId);
         if (!slot) slot = await findIe(tx, targetId);
         const e = slot.data;
-        if (!visible(e)) return refuse(409, ORG_MISMATCH);
-        if (e && (isUnitConfirmed(e) || isFinalStatus(e.status))) {
+        // 본부 확정 표식은 2단계 단위의 본부 확정자만 묶는다 — 단독 확정 단위에 남아 있는 표식(다른 평가 단위에서 본부 확정을 받고
+        //  옮겨 온 사람)은 배정된(확정 전) 등급으로 본다. 풀어 줄 최종 확정자가 없는 단위라서다(unitConfirmBinds).
+        if (e && (unitConfirmBinds(e, role) || isFinalStatus(e.status))) {
           return refuse(409, '이미 확정되어 수정할 수 없습니다. (수정요청 또는 HR 쿼터 재조정 필요)');
         }
         // 배분표 잔여 — 다른 등급으로 바꾸거나 새로 배정할 때만 확인(이미 그 등급인 사람은 그대로 저장 가능)
@@ -378,13 +418,13 @@ export async function POST(req: NextRequest) {
             // 평가 제외 대상(배정 뒤 휴직 처리된 사람 등)에게 남아 있는 등급은 자리를 차지하지 않는다 — 확정 집계와 같은 기준
             if (exempt || person.id === targetId) continue;
             const other = all.get(person.id)?.data ?? null;
-            if (other && visible(other) && other.execGrade === grade) used++;
+            if (other && other.execGrade === grade) used++;
           }
           if (used >= limit) return refuse(409, `${grade}등급은 배분 인원(${limit}명)이 모두 배정되어 있습니다.`);
         }
         writeIe(tx, slot, target, { execGrade: grade, execComment: comment });
         if ((e?.execGrade ?? undefined) !== grade) {
-          audit(tx, target.id, target.name ?? '', `execGrade: ${e?.execGrade ?? '∅'} → ${grade}`);
+          audit(tx, target.id, target.name ?? '', `execGrade: ${e?.execGrade ?? '∅'} → ${grade}${carriedNote(e)}`);
         }
         return {};
       });
@@ -399,8 +439,12 @@ export async function POST(req: NextRequest) {
       const target = personById.get(targetId);
       const unitId = target ? ctx.unitOf(target) : null;
       const role = unitId ? ctx.confirmRoleOfUnit(unitId) : null;
-      // 해제 권한은 배정 권한과 같다 — 평가 단위의 확정자(단독·본부 확정자)만
-      if (!target || !unitId || !ctx.canConfirm || (role !== 'SOLE' && role !== 'UNIT')) {
+      // 해제 권한은 배정 권한과 같다 — 평가 단위의 확정자(단독·본부 확정자)만, 배정 대상(재직 중인 팀원·팀장)에게만.
+      //  퇴사(비활성)한 사람의 평가 문서는 확정자에게 내려주지 않으므로(api/evaluation/individual) 읽지 못하는 문서를 고치지도 못하게 한다.
+      //  배정 대상이 아닌 사람(퇴사자·임원 역할 계정)에게 남은 등급은 배분 자리를 차지하지 않는다(membersOfUnit — 풀어야 할 일이 없다).
+      //  평가 제외 대상(휴직자 등 — 재직 중)에게 남은 등급은 종전대로 푼다.
+      const isTarget = !!target && !!target.isActive && (target.role === 'MEMBER' || target.role === 'TEAM_LEAD');
+      if (!target || !isTarget || !unitId || !ctx.canConfirm || (role !== 'SOLE' && role !== 'UNIT')) {
         return fail(403, '이 대상자의 등급 배정을 해제할 권한이 없습니다.');
       }
       if (targetId === uid) return fail(403, '본인의 등급은 직접 변경할 수 없습니다.');
@@ -408,12 +452,11 @@ export async function POST(req: NextRequest) {
         const slot = await findIe(tx, targetId);
         const e = slot.data;
         if (!e || !e.execGrade) return refuse(409, '배정된 등급이 없습니다. 화면을 새로고침해 주세요.');
-        if (!visible(e)) return refuse(409, ORG_MISMATCH);
-        if (isUnitConfirmed(e) || isFinalStatus(e.status)) {
+        if (unitConfirmBinds(e, role) || isFinalStatus(e.status)) {
           return refuse(409, '이미 확정되어 수정할 수 없습니다. (수정요청 또는 HR 쿼터 재조정 필요)');
         }
         writeIe(tx, slot, target, { execGrade: FieldValue.delete() });
-        audit(tx, target.id, target.name ?? '', `execGrade: ${e.execGrade} → ∅ (배정 해제)`);
+        audit(tx, target.id, target.name ?? '', `execGrade: ${e.execGrade} → ∅ (배정 해제)${carriedNote(e)}`);
         return {};
       });
       return done(result);
@@ -424,12 +467,12 @@ export async function POST(req: NextRequest) {
     const role = unitId ? ctx.confirmRoleOfUnit(unitId) : null;
     if (!unitId || !ctx.canConfirm || !role) return fail(403, '이 평가 단위를 확정할 권한이 없습니다.');
     const unitName = orgById.get(unitId)?.name ?? '';
-    /** 평가 단위의 평가 대상(휴직자·하반기 입사자 제외)과 그 문서 — 내 조회 범위 밖 문서는 없는 것으로 본다(화면과 동일) */
+    /** 평가 단위의 평가 대상(휴직자·하반기 입사자 제외)과 그 문서 — 문서는 사람을 따라간다(적힌 소속과 무관하게 지금 이 단위 사람의 문서다) */
     const targetsOf = (all: Map<string, IeSlot>) => ctx.membersOfUnit(unitId, year)
       .filter(m => !m.exempt)
       .map(m => {
         const slot = all.get(m.person.id) ?? null;
-        return { person: m.person, slot, e: slot && visible(slot.data) ? slot.data : null };
+        return { person: m.person, slot, e: slot ? slot.data : null };
       });
 
     if (op === 'unitConfirm') {
@@ -465,7 +508,9 @@ export async function POST(req: NextRequest) {
         if (unassigned.length > 0) {
           return refuse(409, `미배정 ${unassigned.length}명 — 전원에게 등급을 배정해야 확정할 수 있습니다.`);
         }
-        const todo = targets.filter(t => !isUnitConfirmed(t.e) && !isFinalStatus(t.e?.status));
+        // 단독 확정 단위에서는 본부 확정 표식이 남아 있는 사람(다른 평가 단위에서 본부 확정을 받고 옮겨 온 사람)도 함께 최종 확정한다 —
+        //  종전에는 그 사람만 조용히 빠져 확정되지 않은 채 남았다. 본부 확정(UNIT)은 종전대로 이미 본부 확정된 사람을 건너뛴다.
+        const todo = targets.filter(t => !unitConfirmBinds(t.e, role) && !isFinalStatus(t.e?.status));
         if (todo.length === 0) return refuse(409, '이미 확정되었습니다.');
         // 배분표 초과 확인 — 배정 뒤 배분표가 줄어든 경우 등, 등급별 인원이 배분 인원을 넘으면 확정하지 않는다
         const over: string[] = [];
@@ -482,7 +527,9 @@ export async function POST(req: NextRequest) {
             ? { status: 'EXEC_CONFIRMED', execConfirmedBy: uid, execConfirmedAt: now, execComment: t.e!.execComment ?? '' }
             : { status: 'HQ_REVIEWED', unitConfirmedBy: uid, unitConfirmedAt: now, execComment: t.e!.execComment ?? '' });
         }
-        audit(tx, unitId, unitName, `${unitName} ${role === 'SOLE' ? '평가완료(최종 확정)' : '본부 확정'} ${todo.length}명`);
+        const carried = todo.filter(t => isUnitConfirmed(t.e)).length;
+        audit(tx, unitId, unitName, `${unitName} ${role === 'SOLE' ? '평가완료(최종 확정)' : '본부 확정'} ${todo.length}명`
+          + (carried > 0 ? ` (본부 확정 표식이 남아 있던 ${carried}명 포함)` : ''));
         return { role, count: todo.length, total: targets.length };
       });
       return done(result);

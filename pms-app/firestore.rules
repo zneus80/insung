@@ -82,6 +82,11 @@ service cloud.firestore {
     function noTopPriv(d) {
       return d.get('isHrMaster', false) == false && d.get('role', '') != 'CEO';
     }
+    // 사용자 문서의 소속 조직 — 칸 없음·null·빈 글자를 모두 '소속 없음'으로 본다(저장 모양이 달라도 '변경 없음'으로 판정되게)
+    function orgIdOrNone(d) {
+      let v = d.get('organizationId', '');
+      return v == null ? '' : v;
+    }
     match /users/{uid} {
       // 본인 문서 단건 조회는 직원 정보가 아직 없거나 비활성이어도 허용(로그인 직후 상태 판정·초대 수락 흐름)
       allow get: if isSignedIn() && request.auth.uid == uid;
@@ -99,6 +104,8 @@ service cloud.firestore {
       //  · HR마스터·CEO 의 계정은 HR마스터·CEO 만 수정·삭제 (HR관리자가 상위 계정을 비활성화·강등·삭제하는 것 차단)
       //  · HR관리자는 HR 권한 표시를 바꿀 수 없고(기존 값 그대로), 활성화 이력(wasActivated)을 지울 수 없다
       //    (실사용자 문서를 '초대 대기'처럼 꾸며 계정 연결로 비밀번호를 초기화하는 것 차단 — 서버도 따로 확인)
+      //  · HR관리자는 본인 문서의 역할·소속 조직을 바꿀 수 없다(2026-12-29) — 평가 열람·작성 범위가 역할과 소속으로 정해지므로,
+      //    스스로 임원 역할·다른 조직 소속으로 바꿔 그 조직의 평가 자료 범위를 얻는 것을 막는다. 본인 것은 HR마스터·CEO 가 바꾼다.
       allow update: if (
         isUserManager() && (
           isTopAdmin() || (
@@ -107,7 +114,11 @@ service cloud.firestore {
             request.resource.data.get('isHrAdmin', false) == resource.data.get('isHrAdmin', false) &&
             request.resource.data.get('isCeoViewer', false) == resource.data.get('isCeoViewer', false) &&
             (request.resource.data.get('role', '') != 'HR_ADMIN' || resource.data.get('role', '') == 'HR_ADMIN') &&
-            (resource.data.get('wasActivated', false) != true || request.resource.data.get('wasActivated', false) == true)
+            (resource.data.get('wasActivated', false) != true || request.resource.data.get('wasActivated', false) == true) &&
+            (uid != request.auth.uid || (
+              request.resource.data.get('role', '') == resource.data.get('role', '') &&
+              orgIdOrNone(request.resource.data) == orgIdOrNone(resource.data)
+            ))
           )
         )
       ) || (
@@ -126,9 +137,35 @@ service cloud.firestore {
     }
 
     // 조직
+    //  · 조직 관리(생성·수정·삭제)는 종전대로 HR관리자·CEO(쓰기 자격) 가 한다.
+    //  · HR관리자(HR마스터·CEO 아님)는 자기 자신을 조직 책임자로 지정할 수 없고, 자기 소속 조직의 책임자를 바꾸거나 비울 수 없다(2026-12-29).
+    //    평가 열람·작성 범위가 '책임자인 조직'과 '책임자가 비어 있는 소속 조직'(책임자 미지정 보정)으로 정해지므로,
+    //    스스로 책임자가 되거나 소속 조직의 책임자를 비워 자기 범위를 만드는 것을 막는다. 이런 변경은 HR마스터·CEO 가 한다.
+    //    (책임자 칸은 없음·null·빈 글자를 모두 '미지정'으로 본다 — 화면이 저장하는 모양이 달라도 '변경 없음'으로 판정되게)
+    //    새로 만들 때도 같다 — 본인을 책임자로 넣을 수 없고, 본인 소속 조직과 같은 문서 ID 로는 만들 수 없다
+    //    (소속 조직을 지운 뒤 같은 ID 로 책임자 없이 다시 만들어 '책임자 비우기' 제한을 돌아가는 것 차단. 화면은 늘 새 ID 로 만든다).
+    function noLeader(v) { return v == null || v == ''; }
+    // 본인 소속 조직 — 소속이 비어 있는 계정도 오류 없이 판정되게 기본값을 둔다(userOrg() 는 칸이 없으면 오류)
+    function myHomeOrgId() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('organizationId', '');
+    }
+    function orgLeaderChangeOk(orgId) {
+      let nl = request.resource.data.get('leaderId', null);
+      let ol = resource.data.get('leaderId', null);
+      return nl == ol
+        || (noLeader(nl) && noLeader(ol))
+        || (nl != request.auth.uid && orgId != myHomeOrgId());
+    }
+    function orgCreateOk(orgId) {
+      return request.resource.data.get('leaderId', null) != request.auth.uid && orgId != myHomeOrgId();
+    }
     match /organizations/{orgId} {
       allow read: if isAuthenticated();
-      allow write: if isHrAdmin() || isCeoWriter();
+      allow create: if (isHrAdmin() || isCeoWriter())
+        && (isTopAdmin() || orgCreateOk(orgId));
+      allow update: if (isHrAdmin() || isCeoWriter())
+        && (isTopAdmin() || orgLeaderChangeOk(orgId));
+      allow delete: if isHrAdmin() || isCeoWriter();
     }
 
     // 확정(잠금)된 연도인지 — 목표·평가 양식의 생성·수정을 화면뿐 아니라 규칙에서도 막는다
@@ -766,7 +803,9 @@ service cloud.firestore {
       // 목록 조회(list)를 열어두면 누구나 전체 초대 토큰·이메일을 긁어가 남의 초대로 가입할 수 있으므로 HR 만 허용.
       allow get: if true;
       //  (초대 토큰은 가입 열쇠라서 목록 조회도 관리 권한으로 본다 — 조회 권한 계정 제외. 목록을 쓰는 화면은 없다)
-      allow list: if isHrAdmin() || isHrMaster() || isCeoWriter();
+      //  목록은 HR마스터·CEO 만(2026-12-29) — HR관리자가 목록으로 남의 초대 토큰을 얻으면, 가입이 열려 있어
+      //  그 이메일로 먼저 가입해 초대를 수락할 수 있다(CEO 초대장이면 CEO 계정을 얻는다). 단건 조회는 토큰을 아는 사람만 한다.
+      allow list: if isTopAdmin();
       // 최고관리자(CEO) 역할 초대장은 HR 마스터·CEO 만 — 서버가 초대장의 역할을 그대로 부여하므로,
       //   HR 관리자가 CEO 초대장을 만들어 스스로 수락하는 권한 상승 경로를 차단.
       //   옛 역할값 'HR_ADMIN'(HR 관리자 권한으로 인정됨)도 같은 이유로 HR 마스터·CEO 만 — HR 권한 부여는 마스터 몫.
@@ -930,9 +969,14 @@ service cloud.firestore {
       allow write: if isHrAdmin();
     }
 
-    // 근태현황 (전사 읽기, HR관리자·CEO 쓰기)
+    // 근태현황 (연도별 개인 지각·결근 횟수) — 직접 읽기는 본인·HR(관리자·마스터)·최고관리자만, 쓰기는 HR관리자·쓰기 자격이 있는 최고관리자.
+    //  종전에는 재직자 누구나 읽을 수 있어, 화면을 거치지 않으면 일반 팀원도 전 직원의 지각·결근 횟수를 받을 수 있었다(2026-12-30 잠금).
+    //  평가자(팀장·본부장·임원)는 서버(/api/evaluation/attendance)가 평가 자료 읽기 범위를 확인한 뒤 내려준다 — 화면은 모두 그 경로로 읽는다.
+    //  문서 ID 는 `${userId}_${연도}` 다.
     match /attendances/{docId} {
-      allow read: if isAuthenticated();
+      allow read: if isAuthenticated() && (
+        docId.matches('^' + request.auth.uid + '_[0-9]+$') || isHrAdmin() || isHrMaster() || isCeo()
+      );
       allow write: if isHrAdmin() || isCeoWriter();
     }
 

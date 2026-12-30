@@ -118,7 +118,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (profile && (profile.role as string) === 'HR_ADMIN') {
           profile.role = 'TEAM_LEAD';
           profile.isHrAdmin = true;
-          await updateUser(fbUser.uid, { role: 'TEAM_LEAD', isHrAdmin: true });
+          // 옛 역할 값(HR_ADMIN) 정리 — 저장이 거절돼도 로그인은 계속한다.
+          //  본인 역할 변경은 HR 마스터·최고관리자만 할 수 있어(2026-12-29 규칙) 이 저장은 거절될 수 있다. 그때는 HR 마스터가 사용자 관리에서 역할을 바꾼다.
+          try {
+            await updateUser(fbUser.uid, { role: 'TEAM_LEAD', isHrAdmin: true });
+          } catch (e) {
+            console.warn('[auth] 옛 HR_ADMIN 역할 값 정리 실패 — HR 마스터가 사용자 관리에서 역할을 바꿔야 합니다', e);
+          }
         }
         setFirebaseUser(fbUser);
         setRealProfile(profile);
@@ -152,9 +158,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   })();
 
-  const effectiveEvalRole: EffectiveEvalRole = userProfile
-    ? getEffectiveEvalRole(userProfile.id, userProfile.role, userProfile.organizationId, allOrgs)
-    : 'MEMBER';
+  // 조직 목록을 아직 읽지 못했으면(읽는 중·실패) 종전처럼 역할 기준으로 임시 판정한다 — 읽는 동안 평가 메뉴·화면이
+  // '권한 없음'으로 깜빡이지 않게 하려는 것이다. 조직 목록을 읽은 뒤에는 조직 기준 판정을 쓴다
+  // (역할만 있고 책임자가 아닌 계정은 MEMBER — lib/approval-filters.ts). 실제 읽기·쓰기 권한은 서버가 조직 기준으로 다시 판정한다.
+  const effectiveEvalRole: EffectiveEvalRole = !userProfile
+    ? 'MEMBER'
+    : allOrgs.length === 0
+      ? (userProfile.role === 'EXECUTIVE' ? 'EXEC_TOP' : userProfile.role === 'TEAM_LEAD' ? 'TEAM_LEAD' : 'MEMBER')
+      : getEffectiveEvalRole(userProfile.id, userProfile.role, userProfile.organizationId, allOrgs);
 
   const leadsEvalUnit: boolean = !!userProfile && leadsAnyEvalUnit(userProfile.id, allOrgs);
 

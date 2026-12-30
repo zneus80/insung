@@ -23,6 +23,7 @@ import { compareUserByRoleHire } from '@/lib/user-sort';
 import SimpleEvalGate from '@/components/simple-eval/SimpleEvalGate';
 import type { IndividualEvaluation, OrganizationEvaluation, User } from '@/types';
 import { Lock, CheckCircle2, ChevronDown, ChevronUp } from 'lucide-react';
+import { getEffectiveEvalRole, isLeaderlessHome } from '@/lib/approval-filters';
 
 const GRADE_LABELS: Record<string, { label: string; color: string }> = {
   A: { label: 'A등급', color: 'bg-blue-100 text-blue-700' },
@@ -153,7 +154,9 @@ function TeamMembersResultView({ year }: { year: number }) {
       // 본부장 판별: leaderId 인 본부 있거나 본인 소속이 HEADQUARTERS
       const myLedHQ = allOrgs.filter(o => o.leaderId === userProfile.id && o.type === 'HEADQUARTERS');
       const myOrg = allOrgs.find(o => o.id === userProfile.organizationId);
-      const fallbackHQ = myLedHQ.length === 0 && myOrg?.type === 'HEADQUARTERS' ? [myOrg] : [];
+      // 책임자 미지정 보정 — 소속 조직의 책임자가 비어 있을 때만(서버 lib/eval-authz.ts 와 같은 기준, 2026-12-29)
+      const homeUnset = isLeaderlessHome(myOrg);
+      const fallbackHQ = myLedHQ.length === 0 && myOrg?.type === 'HEADQUARTERS' && homeUnset ? [myOrg] : [];
       const hqOrgs = [...myLedHQ, ...fallbackHQ];
       const detectedHQHead = hqOrgs.length > 0;
       setIsHQHead(detectedHQHead);
@@ -173,7 +176,11 @@ function TeamMembersResultView({ year }: { year: number }) {
       } else {
         const ledTeams = allOrgs.filter(o => o.leaderId === userProfile.id);
         const ledIds = ledTeams.flatMap(o => getDescendantIds(o.id, allOrgs));
-        scopeOrgIds = Array.from(new Set([userProfile.organizationId, ...ledIds]));
+        // 소속 조직은 평가 권한이 있을 때만 넣는다 — 책임자가 비어 있어도 맡을 일이 없는 계정(평가 단위가 아닌 팀의 임원 역할)은 팀원과 같다.
+        //  (방금 읽은 조직 목록으로 판정한다 — 서버 lib/eval-authz.ts 와 같은 기준)
+        const homeInScope = homeUnset
+          && getEffectiveEvalRole(userProfile.id, userProfile.role, userProfile.organizationId, allOrgs) !== 'MEMBER';
+        scopeOrgIds = Array.from(new Set([...(homeInScope ? [userProfile.organizationId] : []), ...ledIds]));
       }
 
       const [allUsers, ...evalLists] = await Promise.all([

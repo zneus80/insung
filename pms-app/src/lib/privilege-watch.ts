@@ -10,11 +10,18 @@
  *       (직전 값 문서는 보안 규칙상 클라이언트가 읽거나 고칠 수 없다).
  *
  * 감시 대상
- *  · 사용자: 역할 변경, HR 권한(관리자·마스터·최고관리자 조회) 변경, 팀장·임원급의 소속 변경·계정 활성화,
+ *  · 사용자: 역할 변경, HR 권한(관리자·마스터·최고관리자 조회) 변경, 소속 변경(전원), 팀장·임원급의 계정 활성화,
  *            팀장·임원급 또는 HR 권한을 가진 사용자의 신규 등록
+ *            (소속 변경은 2026-12-30 부터 팀원도 알린다 — 평가 자료의 열람이 '사람의 현재 소속' 기준이 되어,
+ *             누군가의 소속을 바꾸는 것이 곧 그 사람의 평가 자료(지난 해 포함)를 새 조직의 책임자에게 여는 일이 됐다.
+ *             종전에는 팀장·임원급의 소속 변경만 알렸다)
  *  · 조직:   책임자 변경, 상위 조직 변경, 조직 유형 변경, 조직평가 단위 설정 변경
  *
  * 한계: 누가 바꿨는지는 알 수 없다(Firestore 쓰기 감사 로그를 쓰지 않음). 마스터 본인이 한 변경에도 알림이 간다.
+ *       직전 값과 지금 값을 견주는 방식이라, 한 주기(10분) 안에 바꿨다가 되돌린 변경은 잡히지 않는다.
+ *
+ * 순서·분량: 팀원의 소속 변경은 다른 변경 뒤에 둔다(알림 본문은 앞의 15줄만 싣는다). 감사 로그는 한 건에 다 담기지 않으면
+ *       여러 건('(1/3) …')으로 나눠 남긴다 — 알림에서 생략된 줄도 감사 로그에는 모두 남는다.
  */
 import { FieldValue } from 'firebase-admin/firestore';
 import type { Firestore, DocumentSnapshot, DocumentData } from 'firebase-admin/firestore';
@@ -25,7 +32,10 @@ const STATE_DOC_ID = 'privilegeWatch';
 const STATE_VERSION = 1;
 /** 알림 본문에 싣는 최대 줄 수(나머지는 '외 N건' — 전체는 감사 로그에) */
 const MAX_LINES_IN_NOTIFICATION = 15;
+/** 감사 로그 한 건의 details 에 싣는 최대 글자 수 — 넘으면 여러 건으로 나눠 남긴다 */
 const MAX_DETAILS_CHARS = 2800;
+/** 한 번의 스캔이 남기는 감사 로그의 최대 건수(트랜잭션의 쓰기 수를 묶어 둔다 — 넘는 줄은 마지막 건에 건수만 적는다) */
+const MAX_AUDIT_PARTS = 40;
 
 interface UserSig {
   /** 이름 */ n: string;
@@ -121,6 +131,9 @@ function describeFlags(f: string): string {
 /** 직전 값과 현재 값의 차이를 사람이 읽을 문장으로 만든다 */
 export function diffPrivilegeSnapshots(prev: PrivilegeSnapshot, cur: PrivilegeSnapshot): string[] {
   const out: string[] = [];
+  // 팀원의 소속 변경은 맨 뒤에 모은다 — 인사이동 때는 건수가 많을 수 있어, 알림 본문의 첫 줄들과 감사 로그의 앞부분을
+  //  역할·HR 권한·책임자 변경이 차지하게 한다(종전부터 알리던 변경들 사이의 순서는 그대로다).
+  const memberMoves: string[] = [];
 
   // 초대 수락·직접 등록은 사용자 문서 ID 가 바뀐다(임시 ID → 로그인 계정 ID). 같은 이메일이면 같은 사람으로 본다.
   const removedByEmail = new Map<string, string>();
@@ -162,8 +175,9 @@ export function diffPrivilegeSnapshots(prev: PrivilegeSnapshot, cur: PrivilegeSn
       const what = c.f[i] === '1' ? '부여' : c.f[i] === '0' ? '해제' : '비정상 값 입력';
       out.push(`${who}: ${FLAG_LABEL[i]} ${what}`);
     }
-    if (p.o !== c.o && c.r !== 'MEMBER') {
-      out.push(`${who}(${roleLabel(c.r)}): 소속 ${orgName(p.o)} → ${orgName(c.o)}`);
+    // 소속 변경은 역할과 무관하게 알린다 — 그 사람의 평가 자료를 누가 보는지가 소속으로 정해진다(api/evaluation/*, 2026-12-30)
+    if (p.o !== c.o) {
+      (c.r === 'MEMBER' ? memberMoves : out).push(`${who}(${roleLabel(c.r)}): 소속 ${orgName(p.o)} → ${orgName(c.o)}`);
     }
     if (!p.a && c.a && isPrivileged(c)) {
       out.push(`${who}(${roleLabel(c.r)}): 계정 활성화`);
@@ -190,7 +204,30 @@ export function diffPrivilegeSnapshots(prev: PrivilegeSnapshot, cur: PrivilegeSn
     }
     if ((p.s ?? '') !== (c.s ?? '')) out.push(`조직 ${name}: 간편평가 ${c.s === 'Y' ? '지정' : '해제'}`);
   }
-  return out;
+  return out.concat(memberMoves);
+}
+
+/**
+ * 변경 줄들을 감사 로그 details 한 건에 들어가는 크기로 나눈다(줄 단위 — 한 줄이 두 건에 걸치지 않는다).
+ *  · 다 합쳐 한도 안이면 한 건이고 종전과 같은 글이다(' / ' 로 이은 것).
+ *  · 한도를 넘으면 여러 건으로 나눈다 — 종전에는 한도에서 잘라 뒤쪽 변경이 기록에 남지 않았다.
+ *  · 건수가 maxParts 를 넘게 되면 마지막 건 끝에 남은 줄 수만 적는다('… 외 N건').
+ */
+export function chunkPrivilegeDetails(lines: string[], maxChars = MAX_DETAILS_CHARS, maxParts = MAX_AUDIT_PARTS): string[] {
+  const chunks: string[] = [];
+  let cur = '';
+  let i = 0;
+  for (; i < lines.length; i++) {
+    const line = lines[i].length > maxChars ? lines[i].slice(0, maxChars) + ' …' : lines[i];
+    if (cur && cur.length + 3 + line.length > maxChars) {
+      if (chunks.length >= maxParts - 1) break; // 지금 모은 것이 마지막 건이다 — 남은 줄은 건수만 적는다
+      chunks.push(cur);
+      cur = '';
+    }
+    cur = cur ? `${cur} / ${line}` : line;
+  }
+  if (cur) chunks.push(i < lines.length ? `${cur} / … 외 ${lines.length - i}건` : cur);
+  return chunks;
 }
 
 function parseState(snap: DocumentSnapshot): PrivilegeSnapshot | null {
@@ -280,14 +317,17 @@ export async function scanPrivilegeChanges(
         createdAt: now,
       });
     }
-    let details = changes.join(' / ');
-    if (details.length > MAX_DETAILS_CHARS) details = details.slice(0, MAX_DETAILS_CHARS) + ' …';
-    tx.set(db.collection('auditLogs').doc(), {
-      action: 'PRIVILEGE_CHANGE_DETECTED',
-      actorId: 'system',
-      actorName: '자동 스캔 (권한 변경 감시)',
-      details,
-      createdAt: now,
+    // 감사 로그 — 한 건에 다 담기지 않으면 여러 건으로 나눠 남긴다. 팀원의 소속 변경까지 알리게 되어 한 번에 많은 줄이 나올 수 있으므로,
+    //  잘려서 기록에 남지 않는 변경이 없게 한다(알림 본문의 '외 N건 — 감사 로그에서 확인'이 사실이 되게. 2026-12-30)
+    const parts = chunkPrivilegeDetails(changes);
+    parts.forEach((details, i) => {
+      tx.set(db.collection('auditLogs').doc(), {
+        action: 'PRIVILEGE_CHANGE_DETECTED',
+        actorId: 'system',
+        actorName: '자동 스캔 (권한 변경 감시)',
+        details: parts.length > 1 ? `(${i + 1}/${parts.length}) ${details}` : details,
+        createdAt: now,
+      });
     });
     return { baseline: false, changes, notified: cur.masters.length };
   });

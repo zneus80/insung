@@ -47,6 +47,8 @@ const ROLE_COLOR: Record<UserRole, string> = {
   CEO:       'bg-blue-100 text-blue-700',
 };
 
+const SELF_SCOPE_MSG = '본인의 역할·소속 조직은 HR 마스터·최고관리자만 바꿀 수 있습니다.';
+
 export default function UsersPage() {
   return (
     <AuthGuard allowedRoles={['CEO']} requireHrAdmin denyCeoViewer>
@@ -273,6 +275,12 @@ function UsersContent() {
             // 사용자 개별 수정에서만 가능. (소속이 비어 있던 직원의 최초 배정은 허용)
             // 양식의 소속이 비었거나 없는 조직명이어도 기존 소속을 지우지 않는다.
             const keepOrg = !!existing.organizationId;
+            // HR 관리자(HR 마스터·최고관리자 아님)는 본인의 역할·소속을 바꿀 수 없다 — 규칙이 거절하기 전에 이유를 남긴다
+            if (!(userProfile?.isHrMaster || isCeoWriter(userProfile)) && existing.id === userProfile?.id
+                && (role !== existing.role || (!keepOrg && !!organizationId))) {
+              failed.push({ row: rowNum, reason: SELF_SCOPE_MSG });
+              continue;
+            }
             if (keepOrg && organizationId !== existing.organizationId) {
               orgSkipped.push(`${name}(${orgName || '소속 비어 있음'})`);
             }
@@ -338,6 +346,10 @@ function UsersContent() {
   const isTopAdmin = !!userProfile?.isHrMaster || isCeoWriter(userProfile);
   const isProtectedAccount = (u: User) => !isTopAdmin && (!!u.isHrMaster || u.role === 'CEO');
   const PROTECTED_MSG = 'HR 마스터·최고관리자 계정은 HR 마스터만 수정할 수 있습니다.';
+  // HR 관리자(HR 마스터·최고관리자 아님)는 본인의 역할·소속 조직을 바꿀 수 없다(2026-12-29, 보안 규칙 users update 와 같은 기준).
+  //  평가 열람·작성 범위가 역할과 소속으로 정해지므로, 본인 것은 HR 마스터·최고관리자가 바꾼다.
+  const changesOwnScope = (u: User, role: string, organizationId: string) =>
+    !isTopAdmin && u.id === userProfile?.id && (role !== u.role || (organizationId || '') !== (u.organizationId || ''));
 
   // 비밀번호 초기화·삭제 권한 — 서버(/api/admin/reset-password · delete-user)와 같은 기준.
   //  · HR 관리자·HR 마스터가 실행한다(2026-12-24 — 종전에는 HR 마스터 전용).
@@ -350,12 +362,15 @@ function UsersContent() {
     !!u.isHrMaster || !!u.isHrAdmin || !!u.isCeoViewer || u.role === 'CEO' || (u.role as string) === 'HR_ADMIN';
   const canResetPassword = (u: User) => iAmHr && (iAmHrMaster || !isMasterOnlyAccount(u));
   const canDeleteUser = (u: User) => iAmHr && (iAmHrMaster || (!isMasterOnlyAccount(u) && u.id !== userProfile?.id));
+  // 직접 등록도 같은 기준(2026-12-30) — 요청자가 초기 비밀번호를 아는 로그인 계정을 만드는 일이라 비밀번호 초기화와 같다(서버 /api/admin/link-auth).
+  const canDirectRegister = (u: User) => iAmHr && (iAmHrMaster || !isMasterOnlyAccount(u));
   const MASTER_ONLY_MSG = 'HR 권한 계정(HR 마스터·HR 관리자)과 최고관리자 계정은 HR 마스터만 처리할 수 있습니다.';
 
   // 초대 방식: Firestore에 정보만 저장 (isActive: false)
   async function handleSave() {
     if (!form.name) { toast.error('이름을 입력하세요.'); return; }
     if (editing && isProtectedAccount(editing)) { toast.error(PROTECTED_MSG); return; }
+    if (editing && changesOwnScope(editing, form.role, form.organizationId)) { toast.error(SELF_SCOPE_MSG); return; }
     // 사용자 조직 변경 시 기존 목표 처리 방식 묻기 (v0.75 B14)
     let goalsAction: 'transfer' | 'migrate' | 'abandon' | null = null;
     if (editing && form.organizationId && editing.organizationId !== form.organizationId) {
@@ -420,21 +435,18 @@ function UsersContent() {
           viewTag: form.viewTag,
         });
 
-        // Q3: 조직 변경 시 — 당해년도 평가 doc(IE/자기평가/육성면담서)의 organizationId 이전 옵션
+        // 조직 변경 시 — 그 해 진행 중인 평가 자료(개인평가·자기평가·육성면담서·연말평가·근태현황)의 소속 표시를 새 조직으로 함께 옮긴다.
+        //  2026-12-30 개발자 원칙: 열람은 사람의 현재 소속 기준이고 기록은 사람을 따라간다 — 누가 보고 평가하는지는 서버가
+        //  그 사람의 지금 소속으로 판정한다(api/evaluation/*). 그래서 종전의 '함께 이전할지 묻는 창'은 없앴다
+        //  ([취소]를 고르면 문서가 옛 조직에 남아 새 팀장도 옛 팀장도 그 사람을 평가하지 못했다).
+        //  표시를 옮겨 두는 까닭은 기록에 남는 소속(백업 Excel 의 '조직' 칸, 감사 로그 '평가 자료 소속 이전')이 지금 소속과 어긋나지 않게 하려는 것이다.
         if (orgChanged && form.organizationId) {
-          const wantMigrate = confirm(
-            `${form.name}님의 조직이 변경되었습니다.\n\n` +
-            `${activeYear}년 진행 중인 인사평가·자기평가·육성면담서를 새 조직으로 함께 이전하시겠습니까?\n\n` +
-            `[확인] 새 조직 기준으로 평가가 진행됩니다 (새 팀장/임원이 평가).\n` +
-            `[취소] 평가는 기존 조직 기준으로 유지됩니다 (작성 시점 조직 보존).`
-          );
-          if (wantMigrate) {
-            try {
-              const { updated } = await migrateCurrentYearEvalOrg(editing.id, form.organizationId, activeYear);
-              if (updated > 0) toast.success(`${activeYear}년 평가 데이터 ${updated}건을 새 조직으로 이전했습니다.`);
-            } catch (e: any) {
-              toast.error(`평가 데이터 이전 실패: ${e?.message ?? ''}`);
-            }
+          try {
+            const { updated } = await migrateCurrentYearEvalOrg(editing.id, form.organizationId, activeYear);
+            if (updated > 0) toast.success(`${activeYear}년 평가 자료 ${updated}건도 새 조직으로 함께 옮겼습니다. 이제 새 조직의 팀장·임원이 보고 평가합니다.`);
+          } catch (e: any) {
+            // 열람·평가는 사람의 현재 소속으로 판정하므로 그대로 된다 — 문서의 소속 표시만 옛 조직으로 남은 상태다
+            toast.error(`평가 자료의 소속 표시를 옮기지 못했습니다(열람·평가는 새 조직 기준으로 됩니다): ${e?.message ?? ''}`);
           }
         }
         // 감사 로그 — HR 권한 변경 추적
@@ -489,7 +501,13 @@ function UsersContent() {
   // 직접 등록: Firebase Auth 계정 즉시 생성 + 임시 비밀번호 부여
   const [directResult, setDirectResult] = useState<{ name: string; email: string; password: string } | null>(null);
 
+  // 같은 사람의 직접 등록이 겹쳐 실행되지 않게 한다(버튼을 연달아 누른 경우) — 두 요청이 겹치면 한쪽이 거절되고
+  // 안내창의 임시 비밀번호가 실제와 어긋날 수 있다.
+  const directRegisterBusy = useRef(false);
   async function handleDirectRegister(user: User) {
+    if (!canDirectRegister(user)) { toast.error(MASTER_ONLY_MSG); return; }
+    if (directRegisterBusy.current) return;
+    directRegisterBusy.current = true;
     setSaving(true);
     // 로그인 계정 생성·연결은 서버(/api/admin/link-auth)가 처리한다.
     //  · 초기 비밀번호 값을 화면 코드에 두지 않기 위함(브라우저 번들에 들어가면 로그인 없이 읽힘)
@@ -509,6 +527,7 @@ function UsersContent() {
       toast.error(`직접 등록 실패: ${e?.message ?? e}`);
     } finally {
       setSaving(false);
+      directRegisterBusy.current = false;
     }
   }
 
@@ -928,9 +947,11 @@ function UsersContent() {
                           <button onClick={() => handleInvite(user)} className="p-1.5 rounded hover:bg-gray-100" title="초대 링크 생성">
                             <Mail className="h-3.5 w-3.5 text-blue-400" />
                           </button>
-                          <button onClick={() => handleDirectRegister(user)} className="p-1.5 rounded hover:bg-gray-100" title="직접 등록 (임시 비밀번호)">
-                            <UserCheck className="h-3.5 w-3.5 text-green-500" />
-                          </button>
+                          {canDirectRegister(user) && (
+                            <button onClick={() => handleDirectRegister(user)} className="p-1.5 rounded hover:bg-gray-100" title="직접 등록 (임시 비밀번호)">
+                              <UserCheck className="h-3.5 w-3.5 text-green-500" />
+                            </button>
+                          )}
                         </>
                       ) : (
                         <>

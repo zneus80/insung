@@ -34,6 +34,8 @@ function AttendanceContent() {
   const [att, setAtt] = useState<Record<string, Attendance>>({});
   const [drafts, setDrafts] = useState<Record<string, { late: string; absent: string }>>({});
   const [loading, setLoading] = useState(true);
+  // 근태값을 불러오지 못한 상태 — 저장된 값을 모르는 채로 저장하면 비워 둔 칸이 0 으로 덮이므로 입력·저장을 막는다
+  const [attFailed, setAttFailed] = useState(false);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
 
@@ -54,8 +56,12 @@ function AttendanceContent() {
       const active = allUsers.filter(u => u.isActive && u.role !== 'CEO' && u.role !== 'EXECUTIVE');
       setUsers(active);
       setOrgs(allOrgs);
-      // 근태값은 별도 조회(권한·규칙 문제로 실패해도 목록·입력은 가능)
-      const list = await getAttendancesByYear(year).catch(() => [] as Attendance[]);
+      // 근태값은 별도 조회 — 실패해도 목록은 보여 주되, 저장된 값을 모르는 상태이므로 입력·저장은 막는다(다시 불러오면 풀린다)
+      let list: Attendance[] = [];
+      let failed = false;
+      try { list = await getAttendancesByYear(year); } catch { failed = true; }
+      setAttFailed(failed);
+      if (failed) toast.error('근태현황을 불러오지 못했습니다. 다시 불러온 뒤 입력해 주세요.');
       const map = Object.fromEntries(list.map(a => [a.userId, a]));
       setAtt(map);
       setDrafts(Object.fromEntries(active.map(u => [u.id, {
@@ -68,8 +74,16 @@ function AttendanceContent() {
   }
   useEffect(() => { load(); }, [year]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** 근태값을 불러오지 못한 상태에서는 저장하지 않는다 — 비워 둔 칸이 0 으로 저장되어 기존 횟수를 덮을 수 있다 */
+  function blockedByLoadFailure(): boolean {
+    if (!attFailed) return false;
+    toast.error('근태현황을 불러오지 못한 상태입니다. 다시 불러온 뒤 저장해 주세요.');
+    return true;
+  }
+
   async function saveRow(user: User) {
     if (!userProfile) return;
+    if (blockedByLoadFailure()) return;
     const d = drafts[user.id] ?? { late: '', absent: '' };
     const late = parseInt(d.late, 10);
     const absent = parseInt(d.absent, 10);
@@ -123,6 +137,7 @@ function AttendanceContent() {
     const file = e.target.files?.[0];
     if (!file || !userProfile) return;
     e.target.value = '';
+    if (blockedByLoadFailure()) return;
     setUploading(true);
     setUploadResult(null);
     try {
@@ -188,6 +203,13 @@ function AttendanceContent() {
           </div>
         )}
 
+        {attFailed && !loading && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-800 shrink-0">
+            <span><b>근태현황을 불러오지 못했습니다.</b>{isReadOnly ? '' : ' 저장된 값을 확인하지 못한 상태라 입력·저장을 잠시 막았습니다.'}</span>
+            <Button size="sm" variant="outline" onClick={() => load()} className="ml-auto">다시 불러오기</Button>
+          </div>
+        )}
+
         {!isReadOnly && (
           <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 space-y-2 shrink-0">
             <p className="text-sm font-semibold text-indigo-700">엑셀로 일괄 입력</p>
@@ -196,10 +218,10 @@ function AttendanceContent() {
               둘 다 비워둔 사람은 변경되지 않습니다. (동명이인은 이메일로 매칭)
             </p>
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" onClick={downloadTemplate} disabled={loading} className="gap-1.5">
+              <Button size="sm" variant="outline" onClick={downloadTemplate} disabled={loading || attFailed} className="gap-1.5">
                 <Download className="h-4 w-4" /> 양식 다운로드
               </Button>
-              <Button size="sm" onClick={() => fileRef.current?.click()} disabled={uploading} className="gap-1.5">
+              <Button size="sm" onClick={() => fileRef.current?.click()} disabled={uploading || attFailed} className="gap-1.5">
                 {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
                 {uploading ? '업로드 중…' : '엑셀 업로드'}
               </Button>
@@ -252,20 +274,20 @@ function AttendanceContent() {
                     <td className="px-4 py-2 text-center">
                       {isReadOnly
                         ? <span>{att[user.id]?.latenessCount ?? '-'}</span>
-                        : <Input type="number" min={0} value={d.late}
+                        : <Input type="number" min={0} value={d.late} disabled={attFailed}
                             onChange={e => setDrafts(p => ({ ...p, [user.id]: { ...d, late: e.target.value } }))}
                             className="w-20 h-8 text-center mx-auto" placeholder="0" />}
                     </td>
                     <td className="px-4 py-2 text-center">
                       {isReadOnly
                         ? <span>{att[user.id]?.absenceCount ?? '-'}</span>
-                        : <Input type="number" min={0} value={d.absent}
+                        : <Input type="number" min={0} value={d.absent} disabled={attFailed}
                             onChange={e => setDrafts(p => ({ ...p, [user.id]: { ...d, absent: e.target.value } }))}
                             className="w-20 h-8 text-center mx-auto" placeholder="0" />}
                     </td>
                     {!isReadOnly && (
                       <td className="px-4 py-2">
-                        <Button size="sm" variant="outline" disabled={savingId === user.id} onClick={() => saveRow(user)}>
+                        <Button size="sm" variant="outline" disabled={savingId === user.id || attFailed} onClick={() => saveRow(user)}>
                           {savingId === user.id ? '저장 중…' : '저장'}
                         </Button>
                       </td>

@@ -5,6 +5,7 @@ import { useSearchParams } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import { isEvalExcluded } from '@/lib/eval-exclusion';
+import { evalRecordOrgId } from '@/lib/eval-authz';
 import {
   getOrganizations,
   getOrgSnapshot,
@@ -301,6 +302,13 @@ function OrgEvaluationContent() {
     ).length;
   }
 
+  // 그 평가 문서가 이 조직(산하 포함)의 것인가 — 문서에 적힌 소속이 아니라 '그 사람의 지금 소속'으로 본다
+  //  (2026-12-30 개발자 원칙: 기록은 사람을 따라간다 — 서버가 평가 단위의 인원을 세는 것과 같은 기준. lib/eval-authz.ts)
+  function inOrgTree(ie: { userId: string; organizationId?: string }, orgIds: string[]): boolean {
+    const orgId = evalRecordOrgId(ie, allUsers);
+    return !!orgId && orgIds.includes(orgId);
+  }
+
   // 현재 평가 데이터 가져오기
   function getEval(orgId: string) {
     return evaluations.find(e => e.organizationId === orgId);
@@ -346,7 +354,7 @@ function OrgEvaluationContent() {
     const descIds = [org.id, ...findDescendantIds(org.id, allOrgs)];
     const allIEs = wasQuotaConfirmed ? await getAllIndividualEvaluations(year) : [];
     const affectedIEs = allIEs.filter(ie =>
-      descIds.includes(ie.organizationId) &&
+      inOrgTree(ie, descIds) &&
       // 최종 확정(EXEC_CONFIRMED/PUBLISHED) + 중간 단계인 본부 확정(HQ_REVIEWED)도 무효화 → 본부장 재배정 가능
       (ie.status === 'EXEC_CONFIRMED' || ie.status === 'PUBLISHED' || ie.status === 'HQ_REVIEWED')
     );
@@ -438,7 +446,7 @@ function OrgEvaluationContent() {
     const descIds = [org.id, ...findDescendantIds(org.id, allOrgs)];
     const allIEs = await getAllIndividualEvaluations(year);
     const affected = allIEs.filter(ie =>
-      descIds.includes(ie.organizationId) &&
+      inOrgTree(ie, descIds) &&
       // 최종 확정 + 본부 확정(HQ_REVIEWED) 모두 무효화 → 쿼터 재조정 시 본부장부터 다시 배정
       (ie.status === 'EXEC_CONFIRMED' || ie.status === 'PUBLISHED' || ie.status === 'HQ_REVIEWED')
     );

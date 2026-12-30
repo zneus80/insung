@@ -349,7 +349,8 @@ function buildView(owner: Person, sheet: DocumentData | null, c: ViewCtx) {
       submittedAt: sheet.submittedAt ?? null,
       approvedAt: sheet.approvedAt ?? null,
       history,
-      updatedAt: sheet.updatedAt ?? null,
+      // 문서의 마지막 수정 시각은 평가자가 점수를 저장·제출할 때도 바뀐다 — 본인에게 내려주면 평가가 진행됐다는 것을 알 수 있다
+      updatedAt: isOwner ? null : (sheet.updatedAt ?? null),
     }) : null,
     can: {
       edit: editable,

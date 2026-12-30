@@ -94,7 +94,10 @@ export async function POST(req: NextRequest) {
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
     if (!token) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
 
-    const decoded = await auth.verifyIdToken(token);
+    // 잘못되거나 만료된 토큰은 서버 오류(500)가 아니라 인증 실패(401)로 응답
+    let decoded;
+    try { decoded = await auth.verifyIdToken(token); }
+    catch { return NextResponse.json({ error: 'unauthorized' }, { status: 401 }); }
     const userDoc = await db.collection('users').doc(decoded.uid).get();
     const userData = userDoc.data();
     if (!userData || userData.isActive === false || userData.isHrMaster !== true) {

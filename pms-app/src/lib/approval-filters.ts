@@ -2,6 +2,7 @@
 // 대시보드 카운트와 사이드바 승인대기함 표시가 항상 일치하도록 한 곳에서 관리한다.
 
 import type { Goal, Organization, User } from '@/types';
+import { isEvalUnitOrg } from './org-eval';
 
 /**
  * Organization 정렬 비교자.
@@ -322,15 +323,38 @@ export function myStageIdxsIn(
  *                  → 평가등급 확정 권한 (CLAUDE.md §2 케이스 B 최상위 임원).
  *  - 'EXEC_SUB'  : DIVISION 소속 EXECUTIVE 인데 leader 아닌 경우 (부공장장·부부문장).
  *                  → CLAUDE.md §2 케이스 B 차순위 임원. 산하 read·의견 가능, 확정 불가.
- *  - 'HQ_HEAD'   : HQ leader (DIVISION 산하) 또는 HQ 소속 비-leader EXECUTIVE (본부장·부본부장).
+ *  - 'HQ_HEAD'   : HQ leader (DIVISION 산하) 또는 책임자가 비어 있는 HQ 소속 EXECUTIVE (본부장 대행).
  *                  → 산하 read·의견 가능, 확정 불가.
  *  - 'TEAM_LEAD' : TEAM leader.
  *                  → 1차 의견(leadGrade) 권한.
  *  - 'MEMBER'    : 그 외 일반 팀원.
  *
  * 우선순위: 본인이 leader 인 조직 중 가장 상위 type → leader 아닌 EXECUTIVE → ...
+ *
+ * ⚠️ 책임자 미지정 보정(2026-12-29 개발자 승인): 책임자가 아닌데 역할(임원·팀장)만 있는 계정에게 주는 권한은
+ *    '소속 팀·본부의 책임자가 비어 있을 때'만 준다. 다른 사람이 책임자인 조직에 소속만 된 임원·팀장 역할 계정은
+ *    평가 권한이 없다(MEMBER). 예외는 부문(DIVISION) 소속 비책임 임원 = 차순위 임원(CLAUDE.md §2 케이스 B, 설계된 역할).
+ *    보정은 '맡을 일이 생기는 경우'에만 준다 — 팀장 역할 → 1차 추천, 본부 소속 → 2차 의견, 임원 역할 + 독립 팀(평가 단위) → 확정.
+ *    책임자가 비어 있는 팀에 소속된 임원 역할 계정은 그 팀이 평가 단위가 아니면 맡을 일이 없으므로 팀원과 같다.
+ *    같은 기준을 읽기 범위(lib/eval-authz.ts)·쓰기 권한(lib/eval-write-authz.ts)·서버 경로·화면이 함께 쓴다
+ *    — isLeaderlessHome(소속 조직) · isLeaderUnset(평가 단위).
  */
 export type EffectiveEvalRole = 'EXEC_TOP' | 'EXEC_SUB' | 'HQ_HEAD' | 'TEAM_LEAD' | 'MEMBER';
+
+/** 조직의 책임자가 지정되지 않았는가 */
+export function isLeaderUnset(org: Pick<Organization, 'leaderId'> | null | undefined): boolean {
+  return !!org && !org.leaderId;
+}
+
+/**
+ * '책임자 미지정 보정'을 적용해도 되는 소속 조직인가 — 책임자가 비어 있는 팀·본부만.
+ * 회사 최상위 조직·부문은 책임자가 비어 있어도 보정하지 않는다: 보정 범위가 그 아래 전체(전사·부문 전체)라서
+ * 역할만 있는 계정에 주기에는 너무 넓다(CLAUDE.md §6-1 — 애매하면 숨긴다).
+ * (부문 소속 비책임 임원은 보정이 아니라 설계된 차순위 임원이라 이 판정과 무관하다)
+ */
+export function isLeaderlessHome(org: Pick<Organization, 'leaderId' | 'type'> | null | undefined): boolean {
+  return !!org && !org.leaderId && (org.type === 'TEAM' || org.type === 'HEADQUARTERS');
+}
 
 export function getEffectiveEvalRole(
   userId: string,
@@ -364,19 +388,33 @@ export function getEffectiveEvalRole(
   // ③ TEAM leader → 팀장
   if (myLedOrgs.some(o => o.type === 'TEAM')) return 'TEAM_LEAD';
 
-  // ④ leadership 없음 → 본인 소속 조직 + 선언 role 기반 fallback (leaderId 미설정 환경)
-  //    + CLAUDE.md §2 케이스 B (같은 조직 복수 임원 중 비-leader = 차순위)
+  // ④ leadership 없음 → 본인 소속 조직 + 선언 role 기반 보정
+  //    · DIVISION 소속 EXECUTIVE — 부부문장·부공장장(차순위 임원). CLAUDE.md §2 케이스 B 의 설계된 역할이라 책임자 유무와 무관.
+  //    · 그 밖의 보정(본부장·팀장·최상위 임원 대행)은 소속 팀·본부의 책임자가 비어 있을 때만(leaderId 미설정 환경).
+  //      다른 사람이 책임자인 조직에 소속만 된 계정, 회사 최상위 조직·부문에 소속만 된 계정에는 역할만으로 평가 권한을 주지 않는다.
   const myOrg = userOrgId ? allOrgs.find(o => o.id === userOrgId) : undefined;
+  // ①~③에 없는 유형(회사 최상위 조직)의 책임자로 지정된 사람 — 역할만 있는 계정이 아니라 '책임자로 지정된 사람'이다.
+  //  그 자격은 소속 조직이 어디든 같다: 임원 역할이면 최상위 임원(아래 평가 단위의 상위 임원으로서 최종 확정), 팀장 역할이면 종전과 같은 팀장 판정.
+  //  (소속 조직의 책임자일 때만 인정하면, 회사 최상위 조직의 책임자인데 소속은 다른 팀·본부인 임원이 팀원으로 판정되어
+  //   그 임원이 최종 확정해야 하는 평가 단위가 확정자 없이 남는다)
+  const leadsOtherType = myLedOrgs.length > 0;
+  // 판정을 이어 가도 되는 경우 — 소속 팀·본부의 책임자가 비어 있거나(책임자 미지정 보정), 위의 지정된 책임자
+  const homeOpen = isLeaderlessHome(myOrg) || leadsOtherType;
   if (userRole === 'EXECUTIVE') {
-    // HQ 소속 EXECUTIVE — 본부장 (산하 read 가능, 확정 불가)
-    if (myOrg?.type === 'HEADQUARTERS' && hasDivisionAncestor(myOrg)) return 'HQ_HEAD';
-    if (myOrg?.type === 'HEADQUARTERS') return 'HQ_HEAD'; // 최상위 HQ + 비-leader = 차순위 본부장
-    // DIVISION 소속 EXECUTIVE — 부부문장·부공장장 (차순위)
     if (myOrg?.type === 'DIVISION') return 'EXEC_SUB';
-    // 그 외 (COMPANY 직속 등) — 최상위 임원
+    if (!homeOpen) return 'MEMBER';
+    // 책임자가 비어 있는 HQ 소속 EXECUTIVE — 본부장 대행 (산하 read 가능, 확정 불가).
+    //   다른 사람이 책임자인 본부에는 대행이 없다 — 여기까지 온 그런 계정은 위의 지정된 책임자뿐이고, 아래에서 최상위 임원이 된다
+    //   (종전에는 그 본부의 본부장 대행으로 판정했다. 소속 본부를 통한 보정은 주지 않고 지정된 책임자 자격만 남긴다).
+    if (myOrg?.type === 'HEADQUARTERS' && isLeaderUnset(myOrg)) return 'HQ_HEAD';
+    // 책임자가 비어 있는 TEAM 소속 — 그 팀이 곧 평가 단위(상위에 부문이 없는 독립 팀 등)일 때만 확정자 대행이다.
+    //   다른 평가 단위(부문·본부) 안의 팀이면 임원 역할로 맡을 일이 없다(1차 추천은 팀장, 확정은 그 단위의 책임자).
+    //   맡은 일 없이 그 팀 사람들의 평가 자료만 읽게 되므로 팀원과 같게 둔다(CLAUDE.md §6-1 — 애매하면 숨긴다).
+    if (!leadsOtherType && myOrg?.type === 'TEAM' && isLeaderUnset(myOrg) && !isEvalUnitOrg(myOrg, allOrgs)) return 'MEMBER';
+    // 그 외 (책임자가 비어 있는 독립 팀, 회사 최상위 조직의 책임자로 지정된 임원) — 최상위 임원
     return 'EXEC_TOP';
   }
-  if (userRole === 'TEAM_LEAD') return 'TEAM_LEAD';
+  if (userRole === 'TEAM_LEAD') return homeOpen ? 'TEAM_LEAD' : 'MEMBER';
   return 'MEMBER';
 }
 

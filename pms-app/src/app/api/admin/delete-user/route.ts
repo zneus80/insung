@@ -24,6 +24,7 @@ const USER_DATA_COLLECTIONS = [
   'selfEvaluations',
   'individualEvaluations',
   'mentoringForms',
+  'yearEndEvals',     // 연말평가(옛 양식) — 빠져 있어 삭제된 계정의 문서가 남았다(2026-12-29)
   'progressUpdates',
   'notifications',
   'awards',
@@ -92,6 +93,7 @@ async function resolveTransferTarget(db: Firestore, userId: string, userOrgId: s
  * 권한(2026-12-24 — 종전에는 HR 마스터 전용): HR 관리자·HR 마스터.
  *  · HR 관리자(마스터 아님)는 직원 정보가 있는 일반 계정만 삭제할 수 있다.
  *    HR 권한 계정(HR 마스터·HR 관리자)·최고관리자·CEO 조회 계정, 그리고 본인 계정은 삭제할 수 없다(lib/api-auth isMasterOnlyAccount).
+ *    본인 소속 조직의 책임자 계정도 삭제할 수 없다 — 삭제하면 책임자 칸이 비워져 본인이 그 조직의 평가 권한을 얻을 수 있어서다.
  *  · 삭제자(deletedBy)는 요청 값이 아니라 인증된 호출자로 기록한다.
  *  · 로그인 계정을 이메일로 찾아 지우는 보조 경로는 직원 정보에 적힌 이메일만 쓰고,
  *    HR 관리자의 요청에서는 그 로그인 계정이 다른 직원의 것이면 지우지 않는다(남의 로그인 계정 삭제 차단).
@@ -176,6 +178,17 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'HR 권한 계정(HR 마스터·HR 관리자)과 최고관리자 계정은 HR 마스터만 삭제할 수 있습니다.' }, { status: 403 });
       }
       if (uid === gate.uid) return NextResponse.json({ error: '본인 계정은 삭제할 수 없습니다.' }, { status: 403 });
+      // 본인 소속 조직의 책임자 계정 — 삭제하면 아래 정리 단계에서 그 조직의 책임자 칸이 비워지고,
+      //  '책임자 미지정 보정'(lib/approval-filters.ts)으로 요청자 본인이 그 조직의 평가 권한을 얻을 수 있다.
+      //  조직 관리에서 본인 소속 조직의 책임자를 바꾸지 못하게 한 것(firestore.rules organizations)과 같은 기준이다(2026-12-29).
+      const meSnap = await db.collection('users').doc(gate.uid).get();
+      const myOrgId = meSnap.data()?.organizationId;
+      if (typeof myOrgId === 'string' && myOrgId && !myOrgId.includes('/')) {
+        const myOrgSnap = await db.collection('organizations').doc(myOrgId).get();
+        if (myOrgSnap.exists && myOrgSnap.data()?.leaderId === uid) {
+          return NextResponse.json({ error: '본인 소속 조직의 책임자 계정은 HR 마스터만 삭제할 수 있습니다.' }, { status: 403 });
+        }
+      }
     }
     // 로그인 계정을 이메일로 찾을 때 쓸 값 — 직원 정보의 이메일. 직원 정보가 없는 계정(HR 마스터만 가능)은 요청 값을 쓴다.
     const docEmail = typeof userData?.email === 'string' ? userData.email.trim() : '';

@@ -1,5 +1,5 @@
 import type { Organization } from '@/types';
-import { getEffectiveEvalRole, getDescendantOrgIds } from './approval-filters';
+import { getEffectiveEvalRole, getDescendantOrgIds, isLeaderUnset, isLeaderlessHome } from './approval-filters';
 import { isEvalUnitOrg, nearestEvalUnitId, leadsAnyEvalUnit } from './org-eval';
 import { isEvalExcluded } from './eval-exclusion';
 
@@ -63,11 +63,14 @@ export function buildEvalWriteCtx(actor: EvalPerson, allOrgs: Organization[], us
   const leadsUnit = leadsAnyEvalUnit(actor.id, allOrgs);
 
   // ── 팀원평가(의견) 화면 ──
+  //  역할만 있고 평가 권한이 없는 계정(유효 역할 MEMBER — 다른 사람이 책임자인 조직에 소속만 된 팀장 역할)은 의견을 낼 수 없다.
   const canWriteOpinions = !leadsUnit
-    && (eff === 'TEAM_LEAD' || eff === 'HQ_HEAD' || eff === 'EXEC_SUB' || actor.role === 'TEAM_LEAD');
+    && (eff === 'TEAM_LEAD' || eff === 'HQ_HEAD' || eff === 'EXEC_SUB' || (actor.role === 'TEAM_LEAD' && eff !== 'MEMBER'));
   const ledHq = orgs.filter(o => o.leaderId === actor.id && o.type === 'HEADQUARTERS');
   const myOrg = home ? byId.get(home) : undefined;
-  const fallbackHq = ledHq.length === 0 && myOrg?.type === 'HEADQUARTERS'
+  // 책임자 미지정 보정 — 소속 팀·본부의 책임자가 비어 있을 때만(2026-12-29)
+  const homeUnset = isLeaderlessHome(myOrg);
+  const fallbackHq = ledHq.length === 0 && myOrg?.type === 'HEADQUARTERS' && homeUnset
     && (actor.role === 'EXECUTIVE' || actor.role === 'TEAM_LEAD') ? [myOrg] : [];
   const hqOrgs = [...ledHq, ...fallbackHq];
   const isHqHead = hqOrgs.length > 0;
@@ -76,7 +79,7 @@ export function buildEvalWriteCtx(actor: EvalPerson, allOrgs: Organization[], us
   let opinionScope: Set<string>;
   if (isExecSub && home) opinionScope = new Set([...getDescendantOrgIds(home, orgs), ...ledDesc]);
   else if (isHqHead) opinionScope = new Set(hqOrgs.flatMap(o => getDescendantOrgIds(o.id, orgs)));
-  else opinionScope = new Set([...(home ? [home] : []), ...ledDesc]);
+  else opinionScope = new Set([...(home && homeUnset ? [home] : []), ...ledDesc]);   // 본인이 책임자인 소속 조직은 ledDesc 에 있다
 
   function opinionKindFor(target: EvalPerson): OpinionKind | null {
     if (!canWriteOpinions) return null;
@@ -105,11 +108,12 @@ export function buildEvalWriteCtx(actor: EvalPerson, allOrgs: Organization[], us
       if (u.leaderId === actor.id) roleByUnit.set(u.id, higher ? 'UNIT' : 'SOLE');
       else if (higher === actor.id) roleByUnit.set(u.id, 'FINAL');
     }
-    // 관여 단위가 없으면 본인 소속 기준 평가 단위(책임자 미지정 환경)
+    // 관여 단위가 없으면 본인 소속 조직이 곧 평가 단위이고 그 책임자가 비어 있을 때만 그 단위를 맡는다(책임자 미지정 보정).
+    //  다른 사람이 책임자인 단위, 소속 조직 위쪽의 단위(부문 전체 등)를 소속만으로 맡지 않는다(2026-12-29).
     if (roleByUnit.size === 0 && home) {
       const fb = nearestEvalUnitId(home, orgs);
       const fbUnit = fb ? byId.get(fb) : undefined;
-      if (fbUnit) roleByUnit.set(fbUnit.id, higherExecOf(fbUnit) ? 'FINAL' : 'SOLE');
+      if (fbUnit && fbUnit.id === home && isLeaderUnset(fbUnit)) roleByUnit.set(fbUnit.id, higherExecOf(fbUnit) ? 'FINAL' : 'SOLE');
     }
   }
 
@@ -133,6 +137,27 @@ export function buildEvalWriteCtx(actor: EvalPerson, allOrgs: Organization[], us
   };
 }
 
+/**
+ * 다른 사람이 써 둔 추천(의견)의 작성자가 지금도 이 대상자의 같은 칸을 쓸 수 있는가 (2026-12-30 개발자 결정).
+ *
+ * 추천은 쓴 사람의 것이다 — 같은 대상자의 같은 칸을 쓸 수 있는 평가자가 둘 이상일 때(차순위 임원과 팀장,
+ * 본부가 아닌 상위 조직의 책임자와 그 아래 팀의 팀장 등) 한 사람이 쓴 추천을 다른 자격자가 덮어쓰거나 회수하지 못한다.
+ *  · true  → 작성자가 지금도 쓸 수 있다: 다른 평가자는 수정·회수할 수 없다
+ *  · false → 작성자가 자리를 옮기거나 비활성화·삭제되어 더는 쓸 수 없다: 지금의 자격자가 이어받는다
+ * 서버(/api/evaluation/grade)가 판정하고, 팀원평가 화면이 같은 함수로 입력란을 잠근다.
+ *
+ * @param author 작성자 — 사용자 문서가 없거나 비활성화(isActive 가 정확히 false)됐으면 null 을 넘긴다
+ */
+export function opinionAuthorHolds(
+  author: EvalPerson | null | undefined,
+  target: EvalPerson,
+  kind: OpinionKind,
+  allOrgs: Organization[],
+  users: EvalPerson[],
+): boolean {
+  return !!author && buildEvalWriteCtx(author, allOrgs, users).opinionKindFor(target) === kind;
+}
+
 /** 최종 확정된 평가인가 */
 export function isFinalStatus(status: unknown): boolean {
   return status === 'EXEC_CONFIRMED' || status === 'PUBLISHED';
@@ -144,4 +169,24 @@ export function isFinalStatus(status: unknown): boolean {
  */
 export function isUnitConfirmed(e: { status?: unknown; unitConfirmedBy?: unknown } | null | undefined): boolean {
   return !!e && e.status === 'HQ_REVIEWED' && !!e.unitConfirmedBy;
+}
+
+/**
+ * 본부 확정(1차) 표식이 '그 평가 단위의 확정자'를 묶는가 — 등급 배정·해제·단위 확정의 잠금 판정(서버와 평가등급확정 화면 공용).
+ *
+ * 단독 확정(SOLE) 단위에는 1차 확정 단계가 없다(확정자 위에 최종 확정자가 없다). 그런 단위 사람의 문서에 본부 확정 표식이
+ * 남아 있는 것은 **다른 평가 단위에서 본부 확정을 받은 뒤 옮겨 온 경우**(또는 확정 도중 조직 구조가 바뀐 경우)뿐이고,
+ * 그 표식은 이 단위에서 풀어 줄 사람(수정요청)도 최종 확정할 사람도 없다. 종전에는 그 사람만 배정·해제가 거절되고
+ * '평가완료'에서도 조용히 빠져, 화면은 전원 확정이라고 알리는데 그 사람은 확정되지 않은 채 남았다.
+ * 기록은 사람을 따라간다(2026-12-30 개발자 원칙) — 단독 확정자에게 그 표식은 '배정된(확정 전) 등급'이다:
+ * 다시 배정·해제할 수 있고, 평가완료 때 함께 최종 확정된다.
+ * 2단계 단위(UNIT·FINAL)에서는 종전대로다 — 본부 확정자는 고치지 못하고, 최종 확정자가 확정하거나 수정요청으로 푼다.
+ *
+ * @param role 요청자(보는 사람)가 그 평가 단위에서 맡은 확정 역할. 확정자가 아니면 null — 표식은 그대로 효력이 있다
+ */
+export function unitConfirmBinds(
+  e: { status?: unknown; unitConfirmedBy?: unknown } | null | undefined,
+  role: ConfirmRole | null | undefined,
+): boolean {
+  return role !== 'SOLE' && isUnitConfirmed(e);
 }

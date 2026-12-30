@@ -10,15 +10,23 @@ export const dynamic = 'force-dynamic';
  *   mode: 'single'  → { userId, year }
  *         'byUsers' → { userIds[], year }
  *
- * 권한: 본인(userId===요청자) OR HR(관리자·마스터)/CEO OR 대상 문서의 조직이 내 스코프 내.
+ * 권한: 본인(userId===요청자) OR HR(관리자·마스터)/CEO OR 문서 주인의 '지금 소속'이 내 스코프 내.
  *   (규칙은 owner/HR/CEO 직접 read 만 허용 → 팀장·임원의 타인 조회는 이 프록시 경유)
+ *   2026-12-30 개발자 원칙: 열람은 사람의 현재 소속 기준이고 기록은 사람을 따라간다 — 문서에 적힌 소속(organizationId)은
+ *   판정에 쓰지 않는다(lib/eval-authz.ts evalOwnerOrgId). 조직을 떠난 사람의 문서(지난 연도 포함)는 새 조직의 책임자가 받고,
+ *   퇴사(비활성)한 사람의 문서는 본인·전체 열람자만 받는다.
+ *
+ * 제출 전 육성면담서(2026-12-29): 작성 중이거나 수정 허가로 다시 작성 중인 육성면담서의 내용은 본인과 전체 열람자만 받는다.
+ *   범위 안의 평가자(팀장·본부장·임원)에게는 상태만 내려준다 — 평가 화면은 제출 전 내용을 가려 두는데,
+ *   내용이 응답에 실려 있으면 같은 화면의 AI 성과 요약에 초안이 그대로 들어간다.
+ *   (자기평가는 평가 화면이 '작성중'으로 표시하며 보여 주는 자료라 종전대로다)
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp, cert, ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, Firestore, Timestamp } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
-import { computeEvalReadScopeOrgIds } from '@/lib/eval-authz';
+import { computeEvalReadScopeOrgIds, evalOwnerOrgId, isPlainDocId } from '@/lib/eval-authz';
 import type { Organization } from '@/types';
 
 const ALLOWED_COLLECTIONS = ['selfEvaluations', 'yearEndEvals', 'mentoringForms'] as const;
@@ -42,6 +50,17 @@ function serialize(v: any): any {
     return out;
   }
   return v;
+}
+
+/** 제출 전 육성면담서에서 평가자에게 내려주는 칸 — 누구의 어느 해 문서이고 어떤 상태인지만(내용 없음) */
+const DRAFT_STUB_FIELDS = ['userId', 'organizationId', 'cycleYear', 'status'] as const;
+
+/** 문서를 보는 사람에 맞춰 내려줄 모양으로 만든다 */
+function shapeForViewer(collection: FormCollection, id: string, data: FirebaseFirestore.DocumentData | undefined, full: boolean) {
+  if (full || collection !== 'mentoringForms' || data?.status === 'SUBMITTED') return { ...serialize(data), id };
+  const out: Record<string, unknown> = { id };
+  for (const k of DRAFT_STUB_FIELDS) if (data?.[k] !== undefined) out[k] = data[k];
+  return out;
 }
 
 async function loadAllOrgs(db: Firestore): Promise<Organization[]> {
@@ -92,32 +111,56 @@ export async function POST(req: NextRequest) {
       return scope;
     }
 
-    // 단일 문서 권한 판정
-    async function authorized(docUserId: string, docData: any): Promise<boolean> {
+    // 문서 주인의 '지금 소속' — 계정이 없거나 비활성(퇴사)·소속 없음이면 null (요청 한 번에 필요한 사용자 문서만 읽는다)
+    const ownerOrgCache = new Map<string, string | null>();
+    async function loadOwners(ids: unknown[]): Promise<void> {
+      const need = Array.from(new Set(ids.filter(isPlainDocId))).filter(id => !ownerOrgCache.has(id));
+      if (need.length === 0) return;
+      const snaps = await db.getAll(...need.map(id => db.collection('users').doc(id)));
+      snaps.forEach((snap, i) => ownerOrgCache.set(need[i], snap.exists ? evalOwnerOrgId(snap.data()) : null));
+    }
+
+    // 단일 문서 권한 판정 — 문서에 적힌 소속이 아니라 주인의 지금 소속으로 본다
+    async function authorized(docUserId: unknown): Promise<boolean> {
       if (docUserId === uid || allAccess) return true;
       const s = await getScope();
-      return !!docData?.organizationId && s.has(docData.organizationId);
+      if (s.size === 0 || !isPlainDocId(docUserId)) return false;
+      await loadOwners([docUserId]);
+      const ownerOrg = ownerOrgCache.get(docUserId) ?? null;
+      return !!ownerOrg && s.has(ownerOrg);
     }
 
     if (mode === 'single') {
       const targetUserId: string = body.userId;
       if (!targetUserId) return NextResponse.json({ error: 'userId 필요' }, { status: 400 });
+      // 문서 경로에 넣을 수 없는 값(글자가 아닌 값, '/' 가 든 값 등)은 없는 사람으로 본다
+      if (!isPlainDocId(targetUserId)) return NextResponse.json({ docs: [] });
       const snap = await db.collection(collection).doc(`${targetUserId}_${year}`).get();
       if (!snap.exists) return NextResponse.json({ docs: [] });
       const data = snap.data();
-      if (!(await authorized(data!.userId ?? targetUserId, data))) return NextResponse.json({ docs: [] });
-      return NextResponse.json({ docs: [{ ...serialize(data), id: snap.id }] });
+      const ownerId = data!.userId ?? targetUserId;
+      if (!(await authorized(ownerId))) return NextResponse.json({ docs: [] });
+      return NextResponse.json({ docs: [shapeForViewer(collection, snap.id, data, allAccess || ownerId === uid)] });
     }
 
     if (mode === 'byUsers') {
-      const userIds: string[] = Array.isArray(body.userIds) ? body.userIds : [];
+      // 문서 경로에 넣을 수 없는 값은 건너뛴다(한 건 때문에 요청 전체가 오류로 끝나지 않게)
+      const userIds: string[] = (Array.isArray(body.userIds) ? body.userIds : []).filter(isPlainDocId);
       if (userIds.length === 0) return NextResponse.json({ docs: [] });
       const snaps = await db.getAll(...userIds.map(u => db.collection(collection).doc(`${u}_${year}`)));
+      // 문서의 주인 — 문서에 적힌 userId, 그 칸이 없는 옛 문서는 문서 ID(사용자_연도)의 사용자(한 건 조회와 같은 기준).
+      //  이 문서들은 본인만 자기 ID 로 만들 수 있다(firestore.rules formOwnerCreateOk).
+      const ownerIdOf = (i: number): unknown => snaps[i].data()?.userId ?? userIds[i];
+      // 남의 문서가 섞여 있으면 주인들의 지금 소속을 한 번에 읽어 둔다(문서마다 따로 읽지 않게)
+      if (!allAccess && (await getScope()).size > 0) {
+        await loadOwners(snaps.map((snap, i) => (snap.exists ? ownerIdOf(i) : uid)).filter(id => id !== uid));
+      }
       const out: any[] = [];
-      for (const snap of snaps) {
+      for (let i = 0; i < snaps.length; i++) {
+        const snap = snaps[i];
         if (!snap.exists) continue;
-        const data = snap.data()!;
-        if (await authorized(data.userId, data)) out.push({ ...serialize(data), id: snap.id });
+        const ownerId = ownerIdOf(i);
+        if (await authorized(ownerId)) out.push(shapeForViewer(collection, snap.id, snap.data()!, allAccess || ownerId === uid));
       }
       return NextResponse.json({ docs: out });
     }

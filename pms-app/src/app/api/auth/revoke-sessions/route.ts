@@ -15,7 +15,10 @@ export async function POST(req: Request) {
     if (!idToken) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
 
     const auth = adminAuth.getAuth();
-    const decoded = await auth.verifyIdToken(idToken, /*checkRevoked*/ false);
+    // 잘못되거나 만료된 토큰은 서버 오류(500)가 아니라 인증 실패(401)로 응답
+    let decoded;
+    try { decoded = await auth.verifyIdToken(idToken, /*checkRevoked*/ false); }
+    catch { return NextResponse.json({ error: 'unauthorized' }, { status: 401 }); }
     await auth.revokeRefreshTokens(decoded.uid);
     return NextResponse.json({ ok: true });
   } catch (e: any) {

@@ -191,6 +191,14 @@ describe('열람 범위', () => {
     expect((await mine('m1')).body.view.sheet.items).toHaveLength(3);
   });
 
+  it('본인에게는 문서의 마지막 수정 시각을 내려주지 않는다 — 평가자가 점수를 저장·제출한 때를 알 수 없게', async () => {
+    await submit('m1');
+    expect((await mine('m1')).body.view.sheet.updatedAt).toBeNull();
+    expect((await get('m1', 'm1')).body.view.sheet.updatedAt).toBeNull();
+    // 승인 단계의 책임자와 전체 열람자에게는 종전대로 내려간다
+    for (const uid of ['lead', 'head', 'master']) expect((await get(uid, 'm1')).body.view.sheet.updatedAt).toBeTruthy();
+  });
+
   it('요청된 계획서는 승인 단계의 책임자와 전체 열람자(HR 마스터·HR 관리자·최고관리자)만 본다', async () => {
     await submit('m1');
     for (const uid of ['lead', 'head', 'master', 'admin', 'ceo', 'viewer']) {

@@ -1,5 +1,5 @@
 import type { Organization, User } from '@/types';
-import { getDescendantOrgIds, getEffectiveEvalRole } from '@/lib/approval-filters';
+import { getDescendantOrgIds, getEffectiveEvalRole, isLeaderlessHome } from '@/lib/approval-filters';
 import { isEvalUnitOrg, nearestEvalUnitId, leadsAnyEvalUnit } from '@/lib/org-eval';
 
 /**
@@ -67,7 +67,9 @@ export function buildEvalLines(usersAll: User[], orgsAll: Organization[]): { row
 
     const myLedHQ = orgs.filter(o => o.leaderId === v.id && o.type === 'HEADQUARTERS');
     const myOrg = orgById.get(v.organizationId);
-    const fallbackHQ = myLedHQ.length === 0 && myOrg?.type === 'HEADQUARTERS' ? [myOrg] : [];
+    // 책임자 미지정 보정 — 소속 팀·본부의 책임자가 비어 있을 때만(lib/eval-write-authz.ts 와 같은 기준, 2026-12-29)
+    const homeUnset = isLeaderlessHome(myOrg);
+    const fallbackHQ = myLedHQ.length === 0 && myOrg?.type === 'HEADQUARTERS' && homeUnset ? [myOrg] : [];
     const hqOrgs = [...myLedHQ, ...fallbackHQ];
     const isHqHead = hqOrgs.length > 0;
     const ledIds = orgs.filter(o => o.leaderId === v.id).flatMap(o => getDescendantOrgIds(o.id, orgs));
@@ -82,7 +84,7 @@ export function buildEvalLines(usersAll: User[], orgsAll: Organization[]): { row
       scope = hqOrgs.flatMap(o => getDescendantOrgIds(o.id, orgs));
       stage = '2차 의견(본부장)'; includeLeads = true;
     } else {
-      scope = [v.organizationId, ...ledIds];
+      scope = [...(homeUnset ? [v.organizationId] : []), ...ledIds];   // 본인이 책임자인 소속 조직은 ledIds 에 있다
       stage = '1차 의견(팀장)'; includeLeads = false;
     }
     const scopeSet = new Set(scope);
@@ -138,6 +140,17 @@ export function buildEvalLines(usersAll: User[], orgsAll: Organization[]): { row
       issues.push({ level: o.type === 'TEAM' || isEvalUnitOrg(o, orgs) ? 'warn' : 'info', text: `${o.name}: 책임자가 지정되지 않았습니다${o.type === 'HEADQUARTERS' ? ' (본부장 단계는 건너뜁니다)' : ''}` });
     }
     if (o.type === 'TEAM' && n === 0) issues.push({ level: 'info', text: `${o.name}: 소속 인원이 0명입니다${o.leaderId ? ` (책임자 ${nameOf(o.leaderId) || '비활성'})` : ''}` });
+  }
+  // ── 사람 단위 점검: 역할만 있고 평가 권한이 없는 계정 ──
+  //  팀장·임원 역할이지만 책임자인 조직이 없으면(책임자가 비어 있는 팀·본부 소속, 부문의 차순위 임원은 제외) 평가 권한이 없다(2026-12-29).
+  //  역할은 그대로 두고 책임자만 바꾼 인사이동 뒤에 생기기 쉬워 HR 이 알아볼 수 있게 표시한다.
+  for (const v of users) {
+    if (v.role !== 'TEAM_LEAD' && v.role !== 'EXECUTIVE') continue;
+    if (getEffectiveEvalRole(v.id, v.role, v.organizationId, orgs) !== 'MEMBER') continue;
+    issues.push({
+      level: 'warn',
+      text: `${v.name}(${orgById.get(v.organizationId)?.name ?? '소속 없음'}): ${v.role === 'EXECUTIVE' ? '임원' : '팀장'} 역할이지만 책임자인 조직이 없어 평가 권한이 없습니다(팀원과 같음) — 조직 관리에서 책임자로 지정하거나 역할을 확인해 주세요`,
+    });
   }
   return { rows, issues };
 }

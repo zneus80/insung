@@ -829,9 +829,11 @@ export type AuditLogAction =
   | 'BACKUP_RESTORE'     // 백업 복원 (전체 덮어쓰기)
   | 'BACKUP_FAILED'      // 백업 실패 (자동 감지 — D-4)
   | 'USER_DELETE'        // 사용자 삭제
+  | 'USER_REGISTER'      // 로그인 계정 등록 — 직접 등록(HR)·초대 수락(본인). 초대 대기 중 지정된 책임자 자리가 새 계정으로 옮겨지면 함께 적는다 (서버 기록)
   | 'USER_LEAVE_CHANGE'  // 휴직·복직 처리 (인사평가 대상 제외/복귀)
   | 'SIMPLE_EVAL_CHANGE' // 조직의 간편평가 지정·해제·구분 가중치 변경 (조직 관리)
   | 'EVAL_GRADE_CHANGE'  // 평가 등급 변경 — 핵심 확정 이벤트 (D-3)
+  | 'EVAL_ORG_MOVE'      // 평가 문서(개인평가·자기평가·육성면담서)의 소속 조직 이전 — 열람 범위가 바뀐다 (서버 기록)
   | 'READ_ANOMALY_DETECTED'  // 평가 데이터 대량 read 이상 탐지
   | 'PRIVILEGE_CHANGE_DETECTED'  // 사용자 역할·HR 권한·조직 책임자 변경 감지 (자동 스캔)
   | 'AI_EVAL_SUMMARY'    // AI 성과 요약·순위 생성 (인사평가 데이터 AI 처리)
@@ -887,7 +889,7 @@ export interface Attendance {
   year: number;
   latenessCount: number;  // 지각 횟수
   absenceCount: number;   // 결근 횟수
-  updatedBy: string;      // 입력한 HR userId
+  updatedBy?: string;     // 입력한 HR userId — 서버가 HR·최고관리자에게만 내려준다(평가자·본인에게는 없음)
   updatedAt: Date;
 }
 

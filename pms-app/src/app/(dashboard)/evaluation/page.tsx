@@ -29,11 +29,12 @@ import {
   getAttendancesByYear,
   createNotification,
 } from '@/lib/firestore';
-import { approverTitle } from '@/lib/approval-filters';
+import { approverTitle, isLeaderUnset } from '@/lib/approval-filters';
 import { compareUserByRoleHire } from '@/lib/user-sort';
 import { isEvalUnitOrg, nearestEvalUnitId } from '@/lib/org-eval';
 import { getPmIds, getPerformerIds } from '@/lib/innovation';
 import { evalExclusionReason, evalExclusionText, isEvalExcluded } from '@/lib/eval-exclusion';
+import { unitConfirmBinds } from '@/lib/eval-write-authz';
 import Header from '@/components/layout/Header';
 import { useEvalPeriod, EvalPeriodNotice } from '@/components/evaluation/EvalPeriodGate';
 import YearLockBanner from '@/components/layout/YearLockBanner';
@@ -188,11 +189,12 @@ function ExecutiveEvalView() {
         else if (higher === userProfile.id) roleMap[u.id] = 'FINAL';
       }
       let myUnits = evalUnits.filter(u => roleMap[u.id]);
-      // fallback: leaderId 미설정 등으로 관여 단위가 없으면 본인 소속 기준 평가단위
+      // fallback: leaderId 미설정 등으로 관여 단위가 없으면 — 본인 소속 조직이 곧 평가 단위이고 그 책임자가 비어 있을 때만 그 단위를 맡는다.
+      //  다른 사람이 책임자인 단위, 소속 조직 위쪽의 단위를 소속만으로 맡지 않는다(서버 lib/eval-write-authz.ts 와 같은 기준, 2026-12-29).
       if (myUnits.length === 0) {
         const fb = userProfile.organizationId ? nearestEvalUnitId(userProfile.organizationId, orgs) : null;
         const fbUnit = fb ? orgs.find(o => o.id === fb) : undefined;
-        if (fbUnit) { myUnits = [fbUnit]; roleMap[fbUnit.id] = higherExecOf(fbUnit) ? 'FINAL' : 'SOLE'; }
+        if (fbUnit && fbUnit.id === userProfile.organizationId && isLeaderUnset(fbUnit)) { myUnits = [fbUnit]; roleMap[fbUnit.id] = higherExecOf(fbUnit) ? 'FINAL' : 'SOLE'; }
       }
       setRoleByUnit(roleMap);
 
@@ -352,6 +354,13 @@ function ExecutiveEvalView() {
   function isUnitConfirmedEval(ie?: IndividualEvaluation): boolean {
     return ie?.status === 'HQ_REVIEWED' && !!ie.unitConfirmedBy;
   }
+  // 본부 확정 표식이 '이 평가 단위에서 내 배정·확정'을 묶는가 — 서버(api/evaluation/grade)와 같은 판정(lib/eval-write-authz.ts unitConfirmBinds).
+  //  내가 단독 확정자(SOLE)인 단위에는 1차 확정 단계가 없다. 다른 평가 단위에서 본부 확정을 받은 채 옮겨 온 사람의 표식은
+  //  여기서는 '배정된(확정 전) 등급'으로 본다 — 다시 배정·해제할 수 있고 평가완료 때 함께 최종 확정된다(2026-12-30).
+  //  (종전에는 그 사람만 '본부 확정됨 · 부문 임원 최종 확정 대기'로 잠겨, 풀어 줄 사람이 없는 채 확정에서 빠졌다.)
+  function unitConfirmedIn(rootId: string | undefined, ie?: IndividualEvaluation): boolean {
+    return unitConfirmBinds(ie, rootId ? roleByUnit[rootId] ?? null : null);
+  }
 
   // 평가 단위 진행 현황 — 배정/본부확정/최종확정 인원 집계 (버튼 활성·라벨 판단)
   function divisionStats(rootId: string): { total: number; assigned: number; unitConfirmed: number; finalized: number } {
@@ -360,7 +369,7 @@ function ExecutiveEvalView() {
     for (const m of list) {
       const ie = indivEvals[m.id];
       if (ie?.execGrade) assigned++;
-      if (isUnitConfirmedEval(ie)) unitConfirmed++;
+      if (unitConfirmedIn(rootId, ie)) unitConfirmed++;
       if (ie?.status === 'EXEC_CONFIRMED' || ie?.status === 'PUBLISHED') finalized++;
     }
     return { total: list.length, assigned, unitConfirmed, finalized };
@@ -392,7 +401,7 @@ function ExecutiveEvalView() {
     if (!isMemberReadyForEval(m.id)) return false; // 자기평가·육성면담서 미제출이면 배정 불가
     const s = indivEvals[m.id]?.status;
     // 본부 확정·최종 확정(EXEC_CONFIRMED/PUBLISHED) 이후엔 수정 불가
-    return !isUnitConfirmedEval(indivEvals[m.id]) && s !== 'EXEC_CONFIRMED' && s !== 'PUBLISHED';
+    return !unitConfirmedIn(unitByOrg[m.organizationId], indivEvals[m.id]) && s !== 'EXEC_CONFIRMED' && s !== 'PUBLISHED';
   }
 
   // 개인 등급 '배정' — 임시 저장(편집 가능). 단위 확정/최종 확정 전까지는 status 를 올리지 않는다.
@@ -796,7 +805,7 @@ function ExecutiveEvalView() {
                     const memberQuota = quotaOfMember(member); // 멤버 소속 평가단위 쿼터(없으면 null = 미확정)
                     const memberRole = roleOfMember(member);          // SOLE/UNIT/FINAL
                     const canAssign = canAssignMember(member);        // 등급 배정·수정 가능 여부
-                    const isUnitConfirmed = isUnitConfirmedEval(ie); // 본부 확정(1차) 완료
+                    const isUnitConfirmed = unitConfirmedIn(memberUnit, ie); // 본부 확정(1차) 완료 — 내가 단독 확정자인 단위에서는 배정된(확정 전) 등급으로 본다
                     const isFinalView = memberRole === 'FINAL';        // 부문 임원(최종 확정자) 시점 — 읽기 전용
                     return (
                       <div className="rounded-xl border bg-white p-5 space-y-5">

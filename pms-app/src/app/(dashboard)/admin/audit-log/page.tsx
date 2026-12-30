@@ -27,8 +27,10 @@ const ACTION_LABEL: Record<AuditLogAction, string> = {
   BACKUP_RESTORE:    '백업 복원',
   BACKUP_FAILED:     '백업 실패',
   USER_DELETE:       '사용자 삭제',
+  USER_REGISTER:     '계정 등록',
   USER_LEAVE_CHANGE: '휴직·복직 처리',
   EVAL_GRADE_CHANGE: '평가 등급 변경',
+  EVAL_ORG_MOVE:     '평가 자료 소속 이전',
   READ_ANOMALY_DETECTED: '대량 조회 감지',
   PRIVILEGE_CHANGE_DETECTED: '권한 변경 감지',
   AI_EVAL_SUMMARY: 'AI 성과 요약',
@@ -48,8 +50,10 @@ const ACTION_COLOR: Record<AuditLogAction, string> = {
   BACKUP_RESTORE:    'bg-orange-100 text-orange-700',
   BACKUP_FAILED:     'bg-red-100 text-red-700',
   USER_DELETE:       'bg-red-100 text-red-700',
+  USER_REGISTER:     'bg-cyan-100 text-cyan-700',
   USER_LEAVE_CHANGE: 'bg-sky-100 text-sky-700',
   EVAL_GRADE_CHANGE: 'bg-indigo-100 text-indigo-700',
+  EVAL_ORG_MOVE:     'bg-amber-100 text-amber-700',
   READ_ANOMALY_DETECTED: 'bg-red-100 text-red-700',
   PRIVILEGE_CHANGE_DETECTED: 'bg-amber-100 text-amber-700',
   AI_EVAL_SUMMARY: 'bg-violet-100 text-violet-700',
@@ -146,7 +150,7 @@ function AuditLogContent() {
 
   const ACTIONS: ('ALL' | AuditLogAction)[] = [
     'ALL', 'HR_ROLE_GRANT', 'HR_ROLE_REVOKE', 'PASSWORD_RESET',
-    'BACKUP_CREATE', 'BACKUP_DOWNLOAD', 'BACKUP_DELETE', 'USER_DELETE', 'USER_LEAVE_CHANGE',
+    'BACKUP_CREATE', 'BACKUP_DOWNLOAD', 'BACKUP_DELETE', 'USER_DELETE', 'USER_REGISTER', 'USER_LEAVE_CHANGE', 'EVAL_ORG_MOVE',
   ];
 
   return (
