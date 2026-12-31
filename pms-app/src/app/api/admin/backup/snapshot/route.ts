@@ -47,6 +47,7 @@ const BACKUP_COLLECTIONS = [
   'innovationActivities',
   'oneOnOnes',
   'simpleEvalSheets', // 간편평가 업무목표계획서(2026-12-28)
+  'attendances',      // 근태현황(연도별 지각·결근 횟수) — 빠져 있어 백업에 실리지 않았다(2026-12-30)
 ];
 
 /** Timestamp → ISO 문자열로 직렬화 (복원 시 다시 Timestamp 로 변환) */

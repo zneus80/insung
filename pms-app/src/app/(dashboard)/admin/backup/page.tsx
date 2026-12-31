@@ -14,6 +14,7 @@ import {
 import Header from '@/components/layout/Header';
 import AuthGuard from '@/components/layout/AuthGuard';
 import ReauthModal from '@/components/auth/ReauthModal';
+import { attendanceSheetRows } from '@/lib/backup-sheets';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
@@ -447,6 +448,12 @@ function BackupContent() {
         });
         if (simplePlanRows.length > 0) {
           XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(simplePlanRows), '업무목표계획서');
+        }
+
+        // 근태현황 — 연도별 지각·결근 횟수(2026-12-30 부터 백업 대상. 입력된 것이 있을 때만 시트를 만든다)
+        const attendanceRows = attendanceSheetRows(collMap.attendances ?? [], userMap, orgMap, fmtDate);
+        if (attendanceRows.length > 0) {
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(attendanceRows), '근태현황');
         }
 
         // ⑯ 통계 (메타)

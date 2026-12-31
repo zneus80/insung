@@ -29,6 +29,7 @@ const USER_DATA_COLLECTIONS = [
   'notifications',
   'awards',
   'simpleEvalSheets', // 간편평가 업무목표계획서(2026-12-28)
+  'attendances',      // 근태현황(연도별 지각·결근 횟수) — 빠져 있어 삭제된 계정의 문서가 남았다(2026-12-30)
 ];
 
 // 이관 대상 활성 목표 상태 (이외 상태는 백업+삭제)
