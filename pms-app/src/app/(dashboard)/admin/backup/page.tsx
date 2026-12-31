@@ -528,7 +528,7 @@ function BackupContent() {
                 <li>매주 <strong>월요일 09:00</strong> 자동 백업이 실행됩니다.</li>
                 <li>업로드(복원) 시 현재 데이터는 백업 시점 상태로 <strong>전체 덮어쓰기</strong> 됩니다.</li>
                 <li>복원 작업은 비가역적이며 HR 마스터만 실행 가능합니다.</li>
-                <li>Excel 다운로드는 등급·의견을 제외한 보고용입니다.</li>
+                <li>Excel 파일에는 <strong>개인별 평가등급·의견이 모두</strong> 들어 있습니다. HR 마스터 보관용이며, 다른 사람에게 전달하지 마세요.</li>
               </ul>
             </div>
           </div>
