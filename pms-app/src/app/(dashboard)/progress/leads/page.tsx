@@ -20,6 +20,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import { getAllUsers, getOrganizationsForYear, getAllGoalsByYear } from '@/lib/firestore';
 import { compareByHireThenName } from '@/lib/user-sort';
+import { awaitsTopCompletion } from '@/lib/approval-filters';
 import Header from '@/components/layout/Header';
 import YearTabBar from '@/components/layout/YearTabBar';
 import AuthGuard from '@/components/layout/AuthGuard';
@@ -86,6 +87,7 @@ function ProgressContent() {
   const [scopedGoals, setScopedGoals] = useState<Goal[]>([]); // 스코프 내 확정 목표 (조직 체인 기준)
   const [nameById, setNameById] = useState<Record<string, string>>({}); // 수행자/공동수행자 이름 (전 사용자)
   const [teamOrgs, setTeamOrgs] = useState<Organization[]>([]);
+  const [yearOrgs, setYearOrgs] = useState<Organization[]>([]); // 그 연도의 조직 전체 (결재선 판정용)
   // 활성 팀 탭 — 뒤로가기 복원 위해 sessionStorage 에 보존
   const ACTIVE_TEAM_KEY = 'progressLeads.activeTeamId';
   const [activeTeamId, setActiveTeamIdRaw] = useState<string>('');
@@ -101,6 +103,7 @@ function ProgressContent() {
         const [allUsers, allOrgs, allGoals] = await Promise.all([
           getAllUsers(), getOrganizationsForYear(year), getAllGoalsByYear(year),
         ]);
+        setYearOrgs(allOrgs);
         // 내가 leaderId 인 모든 조직 → 산하 ID 집합 (fallback: home 조직)
         const myLeadOrgs = allOrgs.filter(o => o.leaderId === userProfile!.id);
         const rootIds = myLeadOrgs.length > 0
@@ -165,6 +168,9 @@ function ProgressContent() {
       }))
       .filter(p => p.name);
   }
+
+  // 부문 확인까지 끝났고 상위임원의 최종 확인이 남은 목표 — 배지가 '완료'로 보이지 않게
+  const awaitsTop = (g: Goal) => awaitsTopCompletion(g, yearOrgs);
 
   // 보기 모드 — 기본 '팀 목표별'(현재), '개인별'(병렬 카드)
   const [viewMode, setViewMode] = useState<'team' | 'person'>('team');
@@ -255,7 +261,7 @@ function ProgressContent() {
                     teamMembers.length > 0 ? (
                       <div className="p-4 grid gap-3 grid-cols-1 sm:grid-cols-2 xl:grid-cols-3">
                         {[...teamLeads, ...teamMembersOnly].map(user => (
-                          <UserCard key={user.id} user={user} goals={goalsOfUser(user.id)} isLead={teamLeads.some(l => l.id === user.id)} />
+                          <UserCard key={user.id} user={user} goals={goalsOfUser(user.id)} isLead={teamLeads.some(l => l.id === user.id)} awaitsTop={awaitsTop} />
                         ))}
                       </div>
                     ) : (
@@ -269,7 +275,7 @@ function ProgressContent() {
                           <GoalGroup label="추진중" color="blue" goals={teamCounts.inProgress} partsOf={participantsDetailOf} />
                         )}
                         {teamCounts.completed.length > 0 && (
-                          <GoalGroup label="완료" color="green" goals={teamCounts.completed} partsOf={participantsDetailOf} />
+                          <GoalGroup label="완료" color="green" goals={teamCounts.completed} partsOf={participantsDetailOf} awaitsTop={awaitsTop} />
                         )}
                         {teamCounts.abandoned.length > 0 && (
                           <AbandonedGroup goals={teamCounts.abandoned} partsOf={participantsDetailOf} />
@@ -290,7 +296,7 @@ function ProgressContent() {
 }
 
 /** 개인별 보기 — 사용자 1명 카드. 완료/추진중 펼침, 포기는 접힘 토글. 팀장 강조. */
-function UserCard({ user, goals, isLead }: { user: User; goals: Goal[]; isLead?: boolean }) {
+function UserCard({ user, goals, isLead, awaitsTop }: { user: User; goals: Goal[]; isLead?: boolean; awaitsTop: (g: Goal) => boolean }) {
   const { completed, inProgress, abandoned } = bucketize(goals);
   const userAvg = avgProgressExcludingAbandoned(goals);
   const [showAbandoned, setShowAbandoned] = useState(false);
@@ -315,7 +321,7 @@ function UserCard({ user, goals, isLead }: { user: User; goals: Goal[]; isLead?:
       ) : (
         <div className="space-y-2 flex-1">
           {inProgress.length > 0 && <GoalGroup label="추진중" color="blue" goals={inProgress} />}
-          {completed.length > 0 && <GoalGroup label="완료" color="green" goals={completed} />}
+          {completed.length > 0 && <GoalGroup label="완료" color="green" goals={completed} awaitsTop={awaitsTop} />}
           {abandoned.length > 0 && (
             <div>
               <button type="button" onClick={() => setShowAbandoned(v => !v)}
@@ -354,7 +360,7 @@ function AbandonedGroup({ goals, partsOf }: { goals: Goal[]; partsOf?: (g: Goal)
   );
 }
 
-function GoalGroup({ label, color, goals, muted, hideLabel, partsOf }: { label: string; color: 'green' | 'blue' | 'gray'; goals: Goal[]; muted?: boolean; hideLabel?: boolean; partsOf?: (g: Goal) => { id: string; name: string; weight: number | null }[] }) {
+function GoalGroup({ label, color, goals, muted, hideLabel, partsOf, awaitsTop }: { label: string; color: 'green' | 'blue' | 'gray'; goals: Goal[]; muted?: boolean; hideLabel?: boolean; partsOf?: (g: Goal) => { id: string; name: string; weight: number | null }[]; awaitsTop?: (g: Goal) => boolean }) {
   const colorMap = {
     green: 'bg-green-50 border-green-200 text-green-700',
     blue:  'bg-blue-50 border-blue-200 text-blue-700',
@@ -373,7 +379,7 @@ function GoalGroup({ label, color, goals, muted, hideLabel, partsOf }: { label: 
           return (
           <Link key={goal.id} href={`/goals/${goal.id}`}>
             <div className={`flex items-center gap-3 rounded-lg border px-3 py-2 hover:shadow-sm hover:border-blue-200 transition-all cursor-pointer ${muted ? 'bg-gray-50' : 'bg-white'}`}>
-              <GoalStatusBadge goal={goal} unifyActive />
+              <GoalStatusBadge goal={goal} unifyActive awaitingTop={awaitsTop?.(goal)} />
               <div className="flex-1 min-w-0">
                 <p className={`text-sm truncate ${muted ? 'text-gray-500 line-through' : 'text-gray-800'}`}>{goal.title}</p>
                 {parts.length > 1 && <p className="text-[11px] text-purple-500 mt-0.5">공동 {parts.length}명</p>}

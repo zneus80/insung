@@ -23,6 +23,8 @@ import {
   getOrgChain as sharedGetOrgChain,
   getMyApprovalRole as sharedGetMyApprovalRole,
   getApprovalRowState,
+  combineMyApproval,
+  awaitsTopCompletion,
   topExecOrgOf,
   approvalStepName,
   stageLabel,
@@ -30,7 +32,7 @@ import {
   type ApprovalRole,
 } from '@/lib/approval-filters';
 import {
-  myApprovalOrgIds, buildApprovalTeams, approvalGuide, goalParticipants, participantsAfterApproval,
+  myApprovalOrgIds, buildApprovalTeams, approvalGuide, severalSeatsGuide, goalParticipants, participantsAfterApproval,
   type ApprovalTeam, type GoalParticipant,
 } from '@/lib/approval-groups';
 
@@ -289,11 +291,17 @@ function ApprovalsContent() {
       : { state: 'NONE' as const };
   }
 
+  /** 부문 확인까지 끝나고 상위임원의 최종 확인이 남은 목표 — 확정된 연도는 지금 조직으로 판정하지 않는다 */
+  const awaitingTop = (goal: Goal) => !isYearLocked(goal.cycleYear) && awaitsTopCompletion(goal, allOrgs);
+
   function renderRows(list: Goal[]) {
     return (
       <div className="space-y-2">
         {list.map(goal => {
           const rs = rowStateOf(goal);
+          const role = myRole(goal) ?? 'TEAM_LEAD';
+          // 결재선의 자리를 둘 이상 맡은 책임자는 이번 승인으로 처리될 단계를 적는다
+          const mine = userProfile ? combineMyApproval(goal, allOrgs, users[goal.userId]?.role, userProfile) : null;
           return (
             <ApprovalRow
               key={goal.id}
@@ -302,7 +310,9 @@ function ApprovalsContent() {
               requesterOrgName={allOrgs.find(o => o.id === users[goal.userId]?.organizationId)?.name}
               participants={goalParticipants(goal, users, allOrgs)}
               participantsAfter={participantsAfterApproval(goal, users, allOrgs)}
-              approvalRole={myRole(goal) ?? 'TEAM_LEAD'}
+              approvalRole={role}
+              stepLabel={mine ? `${mine.label} 대기` : role === 'HQ_HEAD' ? '2차 승인 대기' : undefined}
+              awaitingTop={awaitingTop(goal)}
               actionLoading={actionLoading === goal.id}
               onPromotionApprove={handlePromotionApprove}
               isUpstream={rs.state === 'UPSTREAM'}
@@ -321,9 +331,10 @@ function ApprovalsContent() {
     // 한 팀의 목록이라 결재선이 모두 같다 — 첫 건으로 내 단계를 정한다. 불러오는 동안에는 건이 없으므로 단계를 적지 않는다.
     const first = [...list.approval, ...list.completion, ...list.abandon][0];
     const role = first ? myRole(first) : null;
-    const step = role && approvalStepName(role, hasTopExec(first));
-    const suffix = role === 'HQ_HEAD' ? ' (본부)' : '';
-    const guide = approvalGuide(role, hasHQ(first), hasTopExec(first));
+    const several = first && userProfile ? severalSeatsGuide(first.organizationId, allOrgs, userProfile) : null;   // 자리를 둘 이상 맡은 책임자
+    const step = several?.steps ?? (role && approvalStepName(role, hasTopExec(first)));
+    const suffix = role === 'HQ_HEAD' && !several ? ' (본부)' : '';
+    const guide = several?.guide ?? approvalGuide(role, hasHQ(first), hasTopExec(first));
     return (
       <>
         {/* 가중치 배분 변경 요청 (약식 승인) */}
@@ -422,6 +433,7 @@ function ApprovalsContent() {
             users={users}
             allOrgs={allOrgs}
             showAllGoals={!!selectedTeam}
+            awaitingTop={awaitingTop}
           >
             {waitingCount(team) > 0 && renderSections({
               approval: approvalGoals.filter(g => team.goals.includes(g)),
@@ -471,11 +483,12 @@ interface TeamBlockProps {
   users: Record<string, AppUser>;
   allOrgs: Organization[];
   showAllGoals: boolean;         // 팀 하나를 골라 볼 때 — 그 밖의 목표도 펼쳐 둔다
+  awaitingTop: (goal: Goal) => boolean;   // 상위임원의 최종 확인이 남았는지(상태 배지용)
   children: React.ReactNode;     // 대기 건 목록
 }
 
 /** 한 팀의 대기 건 + 그 팀의 올해 목표 현황(전체 건수 · 목표가 없는 사람 · 대기함에 없는 목표) */
-function TeamBlock({ team, year, nextCount, users, allOrgs, showAllGoals, children }: TeamBlockProps) {
+function TeamBlock({ team, year, nextCount, users, allOrgs, showAllGoals, awaitingTop, children }: TeamBlockProps) {
   const [open, setOpen] = useState(false);
   const status = team.year;
   const total = team.goals.length + team.weightReqs.length;
@@ -539,6 +552,7 @@ function TeamBlock({ team, year, nextCount, users, allOrgs, showAllGoals, childr
                   key={goal.id}
                   goal={goal}
                   participants={goalParticipants(goal, users, allOrgs)}
+                  awaitingTop={awaitingTop(goal)}
                   fromOrgName={goal.organizationId !== team.orgId ? allOrgs.find(o => o.id === goal.organizationId)?.name : undefined}
                 />
               ))}
@@ -551,10 +565,10 @@ function TeamBlock({ team, year, nextCount, users, allOrgs, showAllGoals, childr
 }
 
 /** 대기함에 없는 팀 목표 한 줄 — 상태 · 제목 · 참여 인원 */
-function TeamGoalRow({ goal, participants, fromOrgName }: { goal: Goal; participants: GoalParticipant[]; fromOrgName?: string }) {
+function TeamGoalRow({ goal, participants, awaitingTop, fromOrgName }: { goal: Goal; participants: GoalParticipant[]; awaitingTop: boolean; fromOrgName?: string }) {
   return (
     <Link href={`/goals/${goal.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-white px-3 py-2 hover:shadow-sm transition-shadow">
-      <GoalStatusBadge goal={goal} unifyActive />
+      <GoalStatusBadge goal={goal} unifyActive awaitingTop={awaitingTop} />
       <span className="flex min-w-[10rem] flex-1 items-center gap-1.5 text-sm text-gray-800">
         {goal.isConfidential && <span title="대내외비"><Lock className="h-3 w-3 text-red-500" /></span>}
         <span className="line-clamp-1">{goal.title}</span>
@@ -624,13 +638,15 @@ interface ApprovalRowProps {
   participants: GoalParticipant[];                // 참여 인원(수행자 먼저)
   participantsAfter: GoalParticipant[] | null;    // 수행자 변경 요청이면 승인 뒤의 참여 인원
   approvalRole: ApprovalRole;
+  stepLabel?: string;            // 내가 처리할 단계 (예: '2차 승인 대기')
+  awaitingTop: boolean;          // 상위임원의 최종 확인이 남았는지(상태 배지용)
   actionLoading: boolean;
   onPromotionApprove: (goal: Goal, promoteToTask: boolean) => void;
   isUpstream?: boolean;          // 차하위 승인권자가 처리하기 전 단계 — 비활성 표시
   pendingStageLabel?: string;    // 다음 처리 대기 단계 라벨 (예: '팀장', '본부장')
 }
 
-function ApprovalRow({ goal, requester, requesterOrgName, participants, participantsAfter, approvalRole, actionLoading, onPromotionApprove, isUpstream, pendingStageLabel }: ApprovalRowProps) {
+function ApprovalRow({ goal, requester, requesterOrgName, participants, participantsAfter, approvalRole, stepLabel, awaitingTop, actionLoading, onPromotionApprove, isUpstream, pendingStageLabel }: ApprovalRowProps) {
   // v0.76: 이관·공동 분류 우선
   let typeBadge: { label: string; cls: string } | null = null;
   if (goal.previousOwnerId) typeBadge = GOAL_TYPE_BADGE['TRANSFERRED'];
@@ -659,10 +675,10 @@ function ApprovalRow({ goal, requester, requesterOrgName, participants, particip
                   {typeBadge.label}
                 </span>
               )}
-              <GoalStatusBadge goal={goal} />
-              {approvalRole === 'HQ_HEAD' && (
+              <GoalStatusBadge goal={goal} awaitingTop={awaitingTop} />
+              {stepLabel && (
                 <span className="shrink-0 text-xs font-medium rounded-full px-2 py-0.5 bg-purple-50 text-purple-700">
-                  2차 승인 대기
+                  {stepLabel}
                 </span>
               )}
               <span className="font-medium text-gray-900 truncate">{goal.title}</span>

@@ -26,6 +26,7 @@ interface GoalCardProps {
   ownerName?: string;             // 수행자 이름 — 외부에서 usersMap 으로 조회해 전달
   participantNames?: string[];    // 공동업무: 수행자+공동수행자 이름을 차례대로(구분 없이) — 강조 표시
   effectiveWeight?: number;       // 정규화된 가중치 % (외부에서 normalizeWeights 로 계산해 전달)
+  awaitingTop?: boolean;          // 상위임원의 완료 최종 확인이 남았는지 (외부에서 awaitsTopCompletion 으로 판정해 전달)
   onEdit?: (goal: Goal) => void;
   onTrash?: (goal: Goal) => void;
   onWithdraw?: (goal: Goal) => void;
@@ -33,7 +34,7 @@ interface GoalCardProps {
   onClick?: (goal: Goal) => void; // 휴지통 다이얼로그 등에서 Link 대신 사용
 }
 
-export default function GoalCard({ goal, ownerName, participantNames, effectiveWeight, onEdit, onTrash, onWithdraw, onResubmit, onClick }: GoalCardProps) {
+export default function GoalCard({ goal, ownerName, participantNames, effectiveWeight, awaitingTop, onEdit, onTrash, onWithdraw, onResubmit, onClick }: GoalCardProps) {
   const router = useRouter();
   const { userProfile } = useAuth();
 
@@ -104,7 +105,7 @@ export default function GoalCard({ goal, ownerName, participantNames, effectiveW
                 <span className="text-sm">{effectiveWeight}</span><span className="text-[10px]">%</span>
               </span>
             )}
-            <GoalStatusBadge goal={goal} />
+            <GoalStatusBadge goal={goal} awaitingTop={awaitingTop} />
           </div>
         </div>
 

@@ -300,9 +300,10 @@ export default function TaskGoalForm({
         : { status: 'DRAFT' as const, fields: {}, stageRole: null };
 
       const submitStatus = isDraft ? 'DRAFT' : autoApproval.status;
-      const autoApprovedHistoryComment = autoApproval.stageRole
-        ? ` (${stageLabel(autoApproval.stageRole)} 단계 자동 승인)`
-        : '';
+      // 자동 승인된 단계 — 팀장이 그 팀의 본부장도 맡고 있으면 두 단계가 함께 승인된다
+      const autoStageName = !autoApproval.stageRole ? ''
+        : autoApproval.fields.leadApprovedBy && autoApproval.fields.hqApprovedBy ? '팀장·본부장' : stageLabel(autoApproval.stageRole);
+      const autoApprovedHistoryComment = autoStageName ? ` (${autoStageName} 단계 자동 승인)` : '';
 
       // 변경 후 알림 발송 헬퍼 — 다음 결재자 + 새 수행자 + 이전 수행자
       async function postSubmitNotifications(goalId: string, goalTitle: string, ownerChangedExtraMsg?: string) {
@@ -511,7 +512,7 @@ export default function TaskGoalForm({
             changeType: 'APPROVED',
             previousStatus: 'PENDING_APPROVAL',
             newStatus: submitStatus,
-            comment: `상신자가 결재자(${stageLabel(autoApproval.stageRole)})임 — 해당 단계 자동 승인`,
+            comment: `상신자가 결재자(${autoStageName})임 — 해당 단계 자동 승인`,
           });
         }
         await postSubmitNotifications(newGoalId, payload.title);

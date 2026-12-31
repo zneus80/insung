@@ -5,7 +5,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import { Plus, Target, Trash2, Users, ChevronDown, ChevronRight, Calendar, Building2, Scale, Lock } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
-import { getMyScopeOrgIds, computeDirectSubmitApproval, stageLabel } from '@/lib/approval-filters';
+import { awaitsTopCompletion, getMyScopeOrgIds, computeDirectSubmitApproval, stageLabel } from '@/lib/approval-filters';
 import { getGoalsByUser, getGoalsByOrganization, getGoalsByOrganizations, getOrganizationsForYear, getAllUsers, getUser, updateGoal, deleteGoal, addGoalHistory } from '@/lib/firestore';
 import { notifyNextApprover } from '@/lib/goal-notifications';
 import { getWeightChangeRequest, submitWeightChangeRequest } from '@/lib/firestore';
@@ -572,6 +572,7 @@ function MyGoalsView() {
                         key={g.id}
                         goal={g}
                         effectiveWeight={weightPct[g.id]}
+                        awaitingTop={awaitsTopCompletion(g, orgsRaw)}
                         ownerName={teamUsers[g.userId]?.name ?? (g.userId === userProfile?.id ? userProfile?.name : undefined)}
                         participantNames={names.length > 1 ? names : undefined}
                         onEdit={isMine && ['DRAFT', 'REJECTED', 'APPROVED', 'IN_PROGRESS'].includes(g.status) ? handleEdit : undefined}
@@ -988,7 +989,7 @@ function OrgGoalsView() {
                               <div className="px-6 pb-4">
                                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                                   {memberGoals.map(g => (
-                                    <GoalCard key={g.id} goal={g} ownerName={userMap[g.userId]?.name} />
+                                    <GoalCard key={g.id} goal={g} ownerName={userMap[g.userId]?.name} awaitingTop={awaitsTopCompletion(g, orgs)} />
                                   ))}
                                 </div>
                               </div>

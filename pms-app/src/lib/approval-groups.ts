@@ -11,7 +11,10 @@
  *  · 어떤 건이 대기함에 오르는지(내 차례 · 앞 단계 검토 중)는 종전대로 approval-filters 가 정한다. 여기서는 묶기만 한다.
  */
 import type { Goal, GoalStatus, Organization, User, WeightChangeRequest } from '@/types';
-import { buildApprovalChain, compareOrgByDisplayOrder, getOrgChain, myStageIdxsIn, type ApprovalRole } from './approval-filters';
+import {
+  approvalStepName, buildApprovalChain, compareOrgByDisplayOrder, getOrgChain, holdsSeveralSeats, leadsStage, myStageIdxsIn, stageLabel,
+  type ApprovalRole, type ApprovalStage,
+} from './approval-filters';
 import { isSimpleEvalOrg } from './simple-eval';
 
 /** 승인자(보는 사람) — 화면의 userProfile */
@@ -219,6 +222,29 @@ export function approvalGuide(role: ApprovalRole | null, hasHq: boolean, hasTopE
     default:
       return null;
   }
+}
+
+/**
+ * 결재선의 자리를 둘 이상 맡은 책임자의 목록 제목·안내(팀원 목표 기준) — 그 밖에는 null 이고 종전 문구를 쓴다. (2026-12-31)
+ * 이어진 단계는 한 번의 승인으로 함께 처리된다(approval-filters combineMyApproval).
+ */
+export function severalSeatsGuide(orgId: string, allOrgs: Organization[], me: Approver): { steps: string; guide: string } | null {
+  if (!holdsSeveralSeats(orgId, allOrgs, me.id)) return null;
+  const chain = buildApprovalChain({ organizationId: orgId } as unknown as Goal, allOrgs, 'MEMBER');
+  const mine = chain.flatMap((s, i) => (leadsStage(s, me) ? [i] : []));
+  if (mine.length < 2) return null; // 본부 직속 목표처럼 맡은 자리는 둘이어도 실제 단계는 하나인 경우
+  const hasTopExec = chain.some(s => s.role === 'TOP_EXEC');
+  const stepOf = (s: ApprovalStage) => approvalStepName(s.role, hasTopExec);
+  const named = (s: ApprovalStage) => `${stageLabel(s.role)} ${stepOf(s)} 승인`;
+  const [first, last] = [mine[0], mine[mine.length - 1]];
+  const steps = mine.map(i => stepOf(chain[i])).join('·');
+  const between = chain.slice(first, last).filter(s => !leadsStage(s, me));
+  const before = chain[first - 1];
+  const after = chain[last + 1];
+  const mineText = between.length > 0
+    ? `${steps} 결재를 맡고 있습니다. 사이의 ${between.map(named).join('·')}이 끝나면 다시 내 차례가 됩니다.`
+    : `${steps} 결재를 모두 맡고 있어${before ? `, ${named(before)}이 끝나면` : ''} 한 번의 승인으로 함께 처리됩니다.`;
+  return { steps, guide: mineText + (after ? ` 그다음 ${stageLabel(after.role)}에게 ${stepOf(after)} 승인 요청이 갑니다.` : '') };
 }
 
 // ── 목표 카드의 참여 인원 ─────────────────────────────────────

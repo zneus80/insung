@@ -22,7 +22,10 @@ import {
   COLLECTIONS,
 } from '@/lib/firestore';
 import { notifyNextApprover, notifyAllChainParties, type GoalBroadcastEvent } from '@/lib/goal-notifications';
-import { approverTitle, approvalStepName, topExecOrgOf, computeDirectSubmitApproval, stageLabel } from '@/lib/approval-filters';
+import {
+  approverTitle, approvalStepName, topExecOrgOf, computeDirectSubmitApproval, stageLabel,
+  holdsSeveralSeats, combineMyApproval, awaitsTopCompletion,
+} from '@/lib/approval-filters';
 import TaskGoalForm from '@/components/goals/TaskGoalForm';
 import MemberInfoModal from '@/components/members/MemberInfoModal';
 import GeneralGoalForm from '@/components/goals/GeneralGoalForm';
@@ -590,7 +593,18 @@ export default function GoalDetailPage() {
       const hqTitle = approverTitle(hqOrg?.leaderId, usersArr, '본부장');
       const execTitle = approverTitle(divOrg?.leaderId ?? hqOrg?.leaderId, usersArr, '임원');
 
-      if (iAmTeamLead && ownerIsMemberLike) {
+      if (severalSeats) {
+        // 결재선의 자리를 둘 이상 맡은 책임자 — 지금 차례부터 이어진 내 단계를 한 번에 처리한다(판정은 lib/approval-filters)
+        const mine = combineMyApproval(goal, allOrgs, ownerRole, userProfile);
+        if (mine) {
+          newStatus = mine.status;
+          updateData = mine.update;
+          const isRequest = goal.status === 'COMPLETED' || goal.status === 'PENDING_ABANDON';   // 완료·포기 요청
+          successMsg = (mine.stages[0].proxyUserId === userProfile.id ? '팀장 부재로 1차를 대행했습니다. ' : '')
+            + `${mine.label}${isRequest ? '' : ' 완료'}.`
+            + (mine.next ? ` ${approverTitle(mine.next.stage.userId, usersArr, stageLabel(mine.next.stage.role))}의 ${mine.next.step} ${goal.status === 'COMPLETED' ? '확인' : '승인'}을 기다립니다.` : '');
+        }
+      } else if (iAmTeamLead && ownerIsMemberLike) {
         if (goal.status === 'PENDING_APPROVAL') {
           // 과제업무: 1차 승인 → LEAD_APPROVED (본부/임원 추가 승인 대기)
           // 주요업무: 팀장이 최종 승인 → APPROVED
@@ -857,10 +871,11 @@ export default function GoalDetailPage() {
             ? (newStatus === 'ABANDONED' ? 'ABANDON_APPROVED' : null)
             : newStatus === 'APPROVED'
               ? 'EXEC_APPROVED'
-              : 'leadApprovedBy' in updateData
-                ? 'LEAD_APPROVED'
-                : 'hqApprovedBy' in updateData
-                  ? 'HQ_APPROVED'
+              // 1차·2차를 함께 승인한 경우(겸직)는 더 나아간 2차 승인으로 알린다
+              : 'hqApprovedBy' in updateData
+                ? 'HQ_APPROVED'
+                : 'leadApprovedBy' in updateData
+                  ? 'LEAD_APPROVED'
                   : null;
       if (broadcastEvent) {
         await notifyAllChainParties({
@@ -873,7 +888,7 @@ export default function GoalDetailPage() {
 
       // ── 목표 소유자 알림: 임원/상위임원 최종 결정(승인·포기·완료확인) 시 ──
       // 상위조직이 있으면 부문 임원 승인은 '중간'이므로 최종 메시지를 보내지 않는다(최종은 상위임원 단계에서).
-      if ((iAmExec || iAmTopExec) && goal.userId !== userProfile.id) {
+      if ((severalSeats || iAmExec || iAmTopExec) && goal.userId !== userProfile.id) {
         try {
           let ownerMsg = '';
           if (newStatus === 'APPROVED') {
@@ -1102,6 +1117,12 @@ export default function GoalDetailPage() {
   const hasTopExec = !!topOrg;
   const execStep = approvalStepName('EXEC', hasTopExec);   // 임원 단계 문구 — '최종', 상위임원이 있으면 '부문'
 
+  // 결재선의 자리를 둘 이상 맡은 책임자(팀장 겸 본부장 · 본부장 겸 부문장 · 부문장 겸 상위임원 · 팀장이 빈 팀의 본부장) (2026-12-31)
+  //  위의 iAm… 은 한 사람에게 자리 하나만 인정하므로, 이들은 목표의 결재 차례로 판정한다: 지금부터 이어진 내 단계를 한 번에 승인하고,
+  //  사이에 다른 사람의 단계가 있으면 그 뒤에 다시 내 차례가 된다.
+  const severalSeats = holdsSeveralSeats(goal.organizationId, allOrgs, userProfile.id);
+  const myCombined = goalOwner && !goalLocked ? combineMyApproval(goal, allOrgs, ownerRole, userProfile) : null;
+
   const canEdit = isOwner && ['DRAFT', 'REJECTED'].includes(goal.status);
   const canDelete = isOwner && ['DRAFT', 'REJECTED'].includes(goal.status);
   const canRequestApproval = isOwner && ['DRAFT', 'REJECTED'].includes(goal.status);
@@ -1183,7 +1204,8 @@ export default function GoalDetailPage() {
     (goal.status === 'PENDING_ABANDON' && !!goal.abandonExecApprovedBy && !goal.abandonTopApprovedBy)
   );
 
-  const canApprove = !goalLocked && (canLeadApprove || canHQApprove || canExecApprove || canTopApprove);
+  const canApprove = severalSeats ? !!myCombined
+    : !goalLocked && (canLeadApprove || canHQApprove || canExecApprove || canTopApprove);
 
   // 완료 확인이 끝난 목표는 아래 단계에서 반려할 수 없다(2026-12-24).
   //  '완료 요청 중'과 '완료 확인 끝'이 같은 COMPLETED 상태라 확인 기록으로 구분한다(규칙 gNotFinalDone 과 동일).
@@ -1195,7 +1217,8 @@ export default function GoalDetailPage() {
   const completionTopDone = goal.status === 'COMPLETED' && !!goal.completionTopApprovedBy;
   const iLeadExecStageOrg = (divOrg ?? hqOrg)?.leaderId === userProfile.id;
   const lowerStageLocked = completionExecDone && !iLeadExecStageOrg;
-  const canReject = !goalLocked && ((iAmTeamLead && !lowerStageLocked && ['PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status) && ownerIsMemberLike) ||
+  // 자리를 둘 이상 맡은 책임자는 본인 차례이면 반려할 수 있다
+  const canReject = severalSeats ? !!myCombined : !goalLocked && ((iAmTeamLead && !lowerStageLocked && ['PENDING_APPROVAL', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status) && ownerIsMemberLike) ||
     (iAmHQHead && !lowerStageLocked && (
       ['LEAD_APPROVED', 'COMPLETED'].includes(goal.status) ||
       // 팀장 신규 목표(PENDING_APPROVAL) 도 본부장이 반려 가능
@@ -1207,6 +1230,7 @@ export default function GoalDetailPage() {
     (iAmTopExec && ['LEAD_APPROVED', 'COMPLETED', 'PENDING_ABANDON'].includes(goal.status)));
 
   function getApproveLabel() {
+    if (myCombined) return myCombined.label;
     if (iAmTopExec) {
       if (goal!.status === 'COMPLETED') return '완료 최종 확인';
       if (goal!.status === 'PENDING_ABANDON') return '포기 최종 승인';
@@ -1295,7 +1319,7 @@ export default function GoalDetailPage() {
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <GoalStatusBadge goal={goal} />
+                <GoalStatusBadge goal={goal} awaitingTop={!goalLocked && awaitsTopCompletion(goal, allOrgs)} />
                 {completionStep && (
                   <span className="text-xs text-purple-600 bg-purple-50 rounded-full px-2.5 py-0.5">
                     {completionStep}
@@ -1520,18 +1544,29 @@ export default function GoalDetailPage() {
             {canApprove && (
               <div className="space-y-3 pt-2 border-t">
                 {/* 승인 단계 레이블 */}
-                <div className="flex items-center gap-2">
-                  {iAmTeamLead && goal.status === 'PENDING_APPROVAL' && (
-                    <span className="text-xs text-indigo-600 bg-indigo-50 rounded px-2 py-1">1차 승인 단계</span>
-                  )}
-                  {iAmHQHead && goal.status === 'LEAD_APPROVED' && (
-                    <span className="text-xs text-purple-600 bg-purple-50 rounded px-2 py-1">2차 승인 단계</span>
-                  )}
-                  {iAmExec && goal.status === 'LEAD_APPROVED' && (
-                    <span className="text-xs text-blue-600 bg-blue-50 rounded px-2 py-1">{execStep} 승인 단계</span>
-                  )}
-                  {iAmExec && goal.status === 'PENDING_APPROVAL' && ownerRole === 'TEAM_LEAD' && (
-                    <span className="text-xs text-blue-600 bg-blue-50 rounded px-2 py-1">팀장 목표 승인</span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {myCombined ? (
+                    <>
+                      <span className="text-xs text-indigo-600 bg-indigo-50 rounded px-2 py-1">{myCombined.label} 단계</span>
+                      {myCombined.stages.length > 1 && (
+                        <span className="text-xs text-gray-500">이어진 단계를 모두 맡고 있어 한 번에 함께 처리됩니다.</span>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {iAmTeamLead && goal.status === 'PENDING_APPROVAL' && (
+                        <span className="text-xs text-indigo-600 bg-indigo-50 rounded px-2 py-1">1차 승인 단계</span>
+                      )}
+                      {iAmHQHead && goal.status === 'LEAD_APPROVED' && (
+                        <span className="text-xs text-purple-600 bg-purple-50 rounded px-2 py-1">2차 승인 단계</span>
+                      )}
+                      {iAmExec && goal.status === 'LEAD_APPROVED' && (
+                        <span className="text-xs text-blue-600 bg-blue-50 rounded px-2 py-1">{execStep} 승인 단계</span>
+                      )}
+                      {iAmExec && goal.status === 'PENDING_APPROVAL' && ownerRole === 'TEAM_LEAD' && (
+                        <span className="text-xs text-blue-600 bg-blue-50 rounded px-2 py-1">팀장 목표 승인</span>
+                      )}
+                    </>
                   )}
                 </div>
 
@@ -1583,7 +1618,8 @@ export default function GoalDetailPage() {
                 {showRejectInput && (
                   <div className="space-y-2 rounded-lg bg-red-50 border border-red-200 p-3">
                     <p className="text-xs font-medium text-red-700">
-                      {iAmTeamLead ? '1차 반려 의견' : iAmHQHead ? '2차 반려 의견' : '최종 반려 의견'}
+                      {myCombined ? `${myCombined.steps} 반려 의견`
+                        : iAmTeamLead ? '1차 반려 의견' : iAmHQHead ? '2차 반려 의견' : '최종 반려 의견'}
                       <span className="text-red-400 ml-1">(필수)</span>
                     </p>
                     <Textarea

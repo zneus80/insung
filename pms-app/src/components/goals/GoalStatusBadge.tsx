@@ -22,9 +22,11 @@ interface Props {
   status?: GoalStatus;
   /** 진행현황 등 '추진중' 그룹 표시용 — APPROVED 도 '진행 중'으로 통일 표기 */
   unifyActive?: boolean;
+  /** 부문 임원까지 완료를 확인했고 상위임원의 최종 확인이 남았는지(approval-filters awaitsTopCompletion) — '완료'로 보이지 않게 한다 */
+  awaitingTop?: boolean;
 }
 
-export default function GoalStatusBadge({ goal, status, unifyActive }: Props) {
+export default function GoalStatusBadge({ goal, status, unifyActive, awaitingTop }: Props) {
   const st = (goal?.status ?? status ?? 'DRAFT') as GoalStatus;
   const base = STATUS_MAP[st] ?? STATUS_MAP.DRAFT;
   let label = base.label;
@@ -38,7 +40,9 @@ export default function GoalStatusBadge({ goal, status, unifyActive }: Props) {
 
   // LEAD_APPROVED 세부 라벨링 — 누가 승인했는지에 따라
   if (goal && st === 'LEAD_APPROVED') {
-    if (goal.hqApprovedBy && goal.leadApprovedBy) label = '본부 2차 승인';
+    // 임원 승인까지 끝났는데 아직 이 상태이면 상위임원의 최종 승인이 남은 것이다(상위임원이 없으면 곧바로 APPROVED)
+    if (goal.approvedBy) label = '부문 승인';
+    else if (goal.hqApprovedBy && goal.leadApprovedBy) label = '본부 2차 승인';
     else if (goal.hqApprovedBy) label = '본부 1차 승인';
     else if (goal.leadApprovedBy) label = '팀장 1차 승인';
     else label = '1차 승인';
@@ -46,7 +50,9 @@ export default function GoalStatusBadge({ goal, status, unifyActive }: Props) {
 
   // COMPLETED 세부 라벨링 — 완료 결재 단계별
   if (goal && st === 'COMPLETED') {
-    if (goal.completionExecApprovedBy) {
+    if (goal.completionExecApprovedBy && awaitingTop) {
+      label = '완료 부문 승인';
+    } else if (goal.completionExecApprovedBy) {
       label = '완료';
       className = 'bg-emerald-100 text-emerald-700';
     } else if (goal.completionHqApprovedBy) {

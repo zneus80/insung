@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
 import { getAllUsers, getOrganizationsForYear, getAllGoalsByYear, getGoalsByUser } from '@/lib/firestore';
-import { getMyScopeOrgIds } from '@/lib/approval-filters';
+import { awaitsTopCompletion, getMyScopeOrgIds } from '@/lib/approval-filters';
 import { toast } from 'sonner';
 import Header from '@/components/layout/Header';
 import YearTabBar from '@/components/layout/YearTabBar';
@@ -48,7 +48,7 @@ function avgProgress(goals: Goal[]): number {
   return Math.round(active.reduce((s, g) => s + g.progress, 0) / active.length);
 }
 
-function PersonalProgressView({ goals, loading }: { goals: Goal[]; loading: boolean }) {
+function PersonalProgressView({ goals, orgs, loading }: { goals: Goal[]; orgs: Organization[]; loading: boolean }) {
   if (loading) return <div className="h-40 animate-pulse rounded-xl bg-gray-100" />;
   if (!goals.length) return (
     <div className="flex flex-col items-center justify-center py-16 text-gray-400">
@@ -74,7 +74,7 @@ function PersonalProgressView({ goals, loading }: { goals: Goal[]; loading: bool
           <div className="rounded-xl border bg-white p-4 hover:shadow-sm transition-shadow space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium text-gray-900 truncate">{goal.title}</span>
-              <GoalStatusBadge goal={goal} />
+              <GoalStatusBadge goal={goal} awaitingTop={awaitsTopCompletion(goal, orgs)} />
             </div>
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-gray-500">
@@ -141,7 +141,7 @@ function ExecProgressSection({
                   <p className="text-sm text-gray-400 py-2">등록된 목표가 없습니다.</p>
                 ) : goals.map(goal => (
                   <div key={goal.id} className="flex items-center gap-3 rounded-lg bg-gray-50 px-3 py-2">
-                    <GoalStatusBadge goal={goal} />
+                    <GoalStatusBadge goal={goal} awaitingTop={awaitsTopCompletion(goal, orgs)} />
                     <span className="text-sm text-gray-700 flex-1 truncate">{goal.title}</span>
                     <div className="flex items-center gap-2 min-w-[80px]">
                       <Progress value={goal.progress} className="h-1.5 flex-1" />
@@ -175,7 +175,7 @@ export default function ProgressPage() {
   const [execLeads, setExecLeads] = useState<User[]>([]);
   const [execMembers, setExecMembers] = useState<User[]>([]);
   const [execGoalsByUser, setExecGoalsByUser] = useState<Record<string, Goal[]>>({});
-  const [execOrgs, setExecOrgs] = useState<Organization[]>([]);
+  const [yearOrgs, setYearOrgs] = useState<Organization[]>([]);   // 그 연도의 조직 (임원 목록 · 본인 목표 목록에서 사용)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   // 5-1: 카드형 — 선택된 최상위 조직 (해당 조직 트리만 하단 전개)
   // 상세 페이지 이동 후 뒤로가기 시 선택 유지 → sessionStorage 보존
@@ -235,7 +235,7 @@ export default function ProgressPage() {
           setExecLeads(leads);
           setExecMembers(members);
           setExecGoalsByUser(gMap);
-          setExecOrgs(allOrgs);
+          setYearOrgs(allOrgs);
         } else if (role === 'TEAM_LEAD') {
           const [allUsers, allOrgs, allGoals] = await Promise.all([
             getAllUsers(), getOrganizationsForYear(year), getAllGoalsByYear(year),
@@ -276,6 +276,7 @@ export default function ProgressPage() {
             getGoalsByUser(profile.id, year),
           ]);
           setMyGoals(ownGoals);
+          setYearOrgs(allOrgs);
           const scopeOrgIds = allOrgs.map(o => o.id);
           const scopeUsers  = allUsers.filter(u => scopeOrgIds.includes(u.organizationId));
           const scopeUserIdSet = new Set(scopeUsers.map(u => u.id));
@@ -307,7 +308,9 @@ export default function ProgressPage() {
           setUsersById(Object.fromEntries(allUsers.map(u => [u.id, u])));
           setTreeNodes(buildTree(null, scopeOrgs, usersByOrg, goalsByUser));
         } else {
-          setMyGoals(await getGoalsByUser(profile.id, year));
+          const [ownGoals, allOrgs] = await Promise.all([getGoalsByUser(profile.id, year), getOrganizationsForYear(year)]);
+          setMyGoals(ownGoals);
+          setYearOrgs(allOrgs);
         }
       } catch (e: any) {
         console.error('진행현황 로드 실패:', e);
@@ -345,14 +348,14 @@ export default function ProgressPage() {
                 <p className="text-xs font-semibold text-gray-500 mb-2">팀장 업무 진행사항</p>
                 <ExecProgressSection
                   title="팀장" users={execLeads} goalsByUser={execGoalsByUser}
-                  orgs={execOrgs} expanded={expanded} setExpanded={setExpanded}
+                  orgs={yearOrgs} expanded={expanded} setExpanded={setExpanded}
                 />
               </div>
               <div>
                 <p className="text-xs font-semibold text-gray-500 mb-2">팀원 업무 진행사항</p>
                 <ExecProgressSection
                   title="팀원" users={execMembers} goalsByUser={execGoalsByUser}
-                  orgs={execOrgs} expanded={expanded} setExpanded={setExpanded}
+                  orgs={yearOrgs} expanded={expanded} setExpanded={setExpanded}
                 />
               </div>
             </div>
@@ -361,7 +364,7 @@ export default function ProgressPage() {
               {isHrAdmin && myGoals.length > 0 && (
                 <div className="space-y-2">
                   <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">내 목표</p>
-                  <PersonalProgressView goals={myGoals} loading={false} />
+                  <PersonalProgressView goals={myGoals} orgs={yearOrgs} loading={false} />
                 </div>
               )}
               {/* 5-1: 부문/공장 카드 가로 나열 → 선택 시 하단에 해당 조직 트리 전개 */}
@@ -414,7 +417,7 @@ export default function ProgressPage() {
               )}
             </>
           ) : (
-            <PersonalProgressView goals={myGoals} loading={loading} />
+            <PersonalProgressView goals={myGoals} orgs={yearOrgs} loading={loading} />
           )}
         </div>
       </div>

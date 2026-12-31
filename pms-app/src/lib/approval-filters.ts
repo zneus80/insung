@@ -1,7 +1,7 @@
 // 승인대기 관련 공유 필터 로직
 // 대시보드 카운트와 사이드바 승인대기함 표시가 항상 일치하도록 한 곳에서 관리한다.
 
-import type { Goal, Organization, User } from '@/types';
+import type { Goal, GoalStatus, Organization, User } from '@/types';
 import { isEvalUnitOrg } from './org-eval';
 
 /**
@@ -297,6 +297,110 @@ export function myStageIdxsIn(
   return out;
 }
 
+// ── 한 사람이 같은 결재선의 자리를 둘 이상 맡은 경우 (2026-12-31 개발자 승인) ─────────────
+//  팀장 겸 본부장 · 본부장 겸 부문장 · 부문장 겸 상위임원, 그리고 팀장이 비어 있는 팀의 1차를 대행하는 본부장.
+//  이어진 내 단계는 한 번의 승인으로 함께 처리하고, 사이에 다른 사람의 단계가 있으면 그 뒤에 다시 내 차례가 된다.
+//  종전에는 상세 화면이 한 사람에게 자리를 하나만 인정해서, 본인의 두 번째 차례에 승인 버튼이 없어 결재가 멈췄다.
+
+/** 그 조직의 결재선에서 책임자 자리를 둘 이상 맡고 있는가 */
+export function holdsSeveralSeats(orgId: string | undefined, allOrgs: Organization[], userId: string): boolean {
+  const chain = orgId ? getOrgChain(orgId, allOrgs) : [];
+  const team = chain.find(o => o.type === 'TEAM');
+  const hq = chain.find(o => o.type === 'HEADQUARTERS');
+  const div = chain.find(o => o.type === 'DIVISION');
+  const seats = [team, hq, div, topExecOrgOf(chain)].filter(o => o?.leaderId === userId).length;
+  const standsInForLead = !!team && !team.leaderId && !!div && hq?.leaderId === userId; // buildApprovalChain 의 proxyUserId 와 같은 조건
+  return seats + (standsInForLead ? 1 : 0) >= 2;
+}
+
+/**
+ * 그 단계를 내가 책임자로 맡는가(1차 대행 포함).
+ * 책임자가 아닌데 승인할 수 있는 경우(차순위 임원 · 책임자 미지정 보정)는 넣지 않는다 — 부부문장이 맡은 본부의 승인을 하면서
+ * 부문장의 최종 승인까지 끝내 버리지 않게 한다.
+ */
+export function leadsStage(stage: ApprovalStage, me: Pick<User, 'id' | 'role'>): boolean {
+  if (stage.role === 'EXEC' && me.role === 'CEO') return false; // 최고관리자는 임원 단계를 결재하지 않는다(상세 화면 iAmExec 와 같은 기준)
+  return stage.userId === me.id || stage.proxyUserId === me.id;
+}
+
+/** 한 단계를 승인하면 목표에 남는 값 — 자리를 하나만 맡은 승인자가 단계마다 저장하는 값과 같다 */
+function approvalRecord(status: GoalStatus, role: ApprovalRole, hasTopExec: boolean, by: string, at: Date): Partial<Goal> {
+  if (status === 'COMPLETED') {
+    if (role === 'TEAM_LEAD') return { completionLeadApprovedBy: by, completionLeadApprovedAt: at };
+    if (role === 'HQ_HEAD') return { completionHqApprovedBy: by, completionHqApprovedAt: at };
+    if (role === 'EXEC') return { completionExecApprovedBy: by, completionExecApprovedAt: at };
+    return { completionTopApprovedBy: by, completionTopApprovedAt: at };
+  }
+  if (status === 'PENDING_ABANDON') {
+    if (role === 'TEAM_LEAD') return { abandonLeadApprovedBy: by, abandonLeadApprovedAt: at };
+    if (role === 'EXEC' && hasTopExec) return { abandonExecApprovedBy: by, abandonExecApprovedAt: at };
+    // 포기 확정 — 다른 화면이 (ABANDONED && approvedBy) 로 확정을 판별하므로 approvedBy 를 함께 남긴다
+    return {
+      status: 'ABANDONED', approvedBy: by, approvedAt: at,
+      ...(role === 'TOP_EXEC' ? { topApprovedBy: by, topApprovedAt: at, abandonTopApprovedBy: by, abandonTopApprovedAt: at } : {}),
+    };
+  }
+  if (role === 'TEAM_LEAD') return { status: 'LEAD_APPROVED', leadApprovedBy: by, leadApprovedAt: at };
+  if (role === 'HQ_HEAD') return { status: 'LEAD_APPROVED', hqApprovedBy: by, hqApprovedAt: at };
+  if (role === 'EXEC') return { status: hasTopExec ? 'LEAD_APPROVED' : 'APPROVED', approvedBy: by, approvedAt: at };
+  return { status: 'APPROVED', topApprovedBy: by, topApprovedAt: at };
+}
+
+/** 자리를 둘 이상 맡은 책임자가 지금 승인하면 처리되는 내용 */
+export interface CombinedApproval {
+  /** 이번 승인으로 처리되는 단계(차례대로) */
+  stages: ApprovalStage[];
+  /** 그 단계들의 이름 — '1차·2차', '부문·최종' */
+  steps: string;
+  /** 하는 일 — '1차·2차 승인' · '완료 1차·2차 확인' · '포기 1차 승인' */
+  label: string;
+  /** 승인한 뒤의 상태 */
+  status: GoalStatus;
+  /** 목표에 저장할 값 */
+  update: Partial<Goal>;
+  /** 다음 결재 단계와 그 이름 — 마지막 결재까지 끝나면 null */
+  next: { stage: ApprovalStage; step: string } | null;
+}
+
+/**
+ * 자리를 둘 이상 맡은 책임자의 승인 — 지금 차례부터 이어진 내 단계를 모두 처리한다.
+ * 자리를 하나만 맡았거나, 본인 목표이거나, 내 차례가 아니면 null.
+ */
+export function combineMyApproval(
+  goal: Goal,
+  allOrgs: Organization[],
+  ownerRole: string | undefined,
+  me: Pick<User, 'id' | 'role'>,
+): CombinedApproval | null {
+  if (goal.userId === me.id || !holdsSeveralSeats(goal.organizationId, allOrgs, me.id)) return null;
+  const chain = buildApprovalChain(goal, allOrgs, ownerRole);
+  const hasLeadStage = chain.some(s => s.role === 'TEAM_LEAD');
+  const hasTopExec = chain.some(s => s.role === 'TOP_EXEC');
+  // 팀장 단계가 없는 목표(팀장 본인 목표)에서는 본부장 단계가 1차다
+  const stepOf = (s: ApprovalStage) => (s.role === 'HQ_HEAD' && !hasLeadStage ? '1차' : approvalStepName(s.role, hasTopExec));
+
+  const at = new Date();
+  const stages: ApprovalStage[] = [];
+  let after = goal;
+  let update: Partial<Goal> = {};
+  let idx = currentPendingStageIdx(after, chain);
+  while (idx >= 0 && leadsStage(chain[idx], me) && !stages.includes(chain[idx])) {
+    const record = approvalRecord(after.status, chain[idx].role, hasTopExec, me.id, at);
+    stages.push(chain[idx]);
+    update = { ...update, ...record };
+    after = { ...after, ...record };
+    idx = currentPendingStageIdx(after, chain);
+  }
+  if (stages.length === 0) return null;
+  if (update.status === goal.status) delete update.status; // 상태가 그대로인 단계는 결재 기록만 남긴다
+  const steps = stages.map(stepOf).join('·');
+  const label = goal.status === 'COMPLETED' ? `완료 ${steps} 확인` : goal.status === 'PENDING_ABANDON' ? `포기 ${steps} 승인` : `${steps} 승인`;
+  return {
+    stages, steps, label, status: after.status, update,
+    next: idx >= 0 ? { stage: chain[idx], step: stepOf(chain[idx]) } : null,
+  };
+}
+
 /**
  * 사용자의 "유효 평가 권한" — 조직 체인 기반(leaderId)으로 동적 결정.
  *
@@ -466,6 +570,19 @@ export function topExecOrgOf(chain: Organization[]): Organization | undefined {
 }
 
 /**
+ * 부문 임원까지 완료를 확인했고 상위임원의 최종 확인이 남은 목표인가 — 상태 배지가 '완료'로 보이지 않게 구분한다. (2026-12-31)
+ * 조직은 그 목표 연도의 구조로 넘긴다. 지금 구조밖에 없는 화면에서는 확정된 연도를 빼야 한다
+ * (그 뒤 조직 개편으로 상위 부문이 생기면 이미 끝난 지난 해 목표까지 확인 전으로 보인다).
+ */
+export function awaitsTopCompletion(
+  goal: Pick<Goal, 'status' | 'organizationId' | 'completionExecApprovedBy' | 'completionTopApprovedBy'>,
+  allOrgs: Organization[],
+): boolean {
+  return goal.status === 'COMPLETED' && !!goal.completionExecApprovedBy && !goal.completionTopApprovedBy
+    && !!topExecOrgOf(getOrgChain(goal.organizationId, allOrgs));
+}
+
+/**
  * 상신자(=변경 행위자)가 새 수행자의 결재 체인에 포함되는 경우,
  * 그 단계까지 자동 승인된 결재 필드/상태를 계산한다.
  * 셀프 승인 방지(예: 팀장 본인이 본인 팀 팀원에게 수행자 재지정 시 팀장 단계 자동 처리).
@@ -473,6 +590,8 @@ export function topExecOrgOf(chain: Organization[]): Organization | undefined {
  * 동작:
  *  - submitter 가 체인에 없음 → { status:'PENDING_APPROVAL', fields:{} } 반환
  *  - submitter 의 단계가 TEAM_LEAD → leadApprovedBy 채움, status='LEAD_APPROVED'
+ *      (그 팀의 본부장도 submitter 이면 hqApprovedBy 까지 채운다 — 남겨 두면 본인에게 다시 승인 차례가 돌아오고,
+ *       본인 목표의 수행자를 팀원으로 바꾸는 요청은 본인이 승인할 수 없어 결재가 멈춘다. 2026-12-31)
  *  - submitter 의 단계가 HQ_HEAD  → hqApprovedBy 채움, status='LEAD_APPROVED'
  *      (leadApprovedBy 는 비워둠 — LEAD_APPROVED 상태에서 hqApprovedBy 가 있으면 currentPendingStageIdx 가
  *       자동으로 EXEC 단계로 진행시키므로 정상 동작)
@@ -512,11 +631,16 @@ export function computeSubmitterAutoApproval(params: {
   const now = new Date();
 
   if (st.role === 'TEAM_LEAD') {
-    return {
-      status: 'LEAD_APPROVED',
-      fields: { leadApprovedBy: params.submitterId, leadApprovedAt: now },
-      stageRole: 'TEAM_LEAD',
-    };
+    const lead = { leadApprovedBy: params.submitterId, leadApprovedAt: now };
+    const next = chain[idx + 1];
+    if (next?.role === 'HQ_HEAD' && next.userId === params.submitterId) {
+      return {
+        status: 'LEAD_APPROVED',
+        fields: { ...lead, hqApprovedBy: params.submitterId, hqApprovedAt: now },
+        stageRole: 'HQ_HEAD',
+      };
+    }
+    return { status: 'LEAD_APPROVED', fields: lead, stageRole: 'TEAM_LEAD' };
   }
   if (st.role === 'HQ_HEAD') {
     return {
@@ -576,7 +700,8 @@ export function computeDirectSubmitApproval(params: {
     submitterRole: params.submitterRole,
     submitterOrgId: params.submitterOrgId,
   });
-  if (params.submitterRole === 'TEAM_LEAD' && auto.stageRole === 'HQ_HEAD') return auto;
+  // (팀장 단계 기록은 다른 사람을 수행자로 지정할 때만 규칙이 받으므로, 본인 목표를 올리는 이 경로에서는 쓰지 않는다)
+  if (params.submitterRole === 'TEAM_LEAD' && auto.stageRole === 'HQ_HEAD' && !auto.fields.leadApprovedBy) return auto;
   return { status: 'PENDING_APPROVAL', fields: {}, stageRole: null };
 }
 
