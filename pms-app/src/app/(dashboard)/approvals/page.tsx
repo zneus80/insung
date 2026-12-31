@@ -2,12 +2,13 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { format } from 'date-fns';
 import { ko } from 'date-fns/locale';
-import { CheckSquare, User, Calendar } from 'lucide-react';
+import { CheckSquare, User, Users, Calendar, ChevronDown, ChevronUp, Lock, UserX } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useActiveYear } from '@/contexts/ActiveYearContext';
-import { getPendingGoalsByOrganizations, getAllUsers, getOrganizations, updateGoal, addGoalHistory, getPendingWeightChangeRequestsForApprover, approveWeightChangeRequest, rejectWeightChangeRequest } from '@/lib/firestore';
+import { getPendingGoalsByOrganizations, getGoalsByOrganizations, getAllUsers, getOrganizations, updateGoal, addGoalHistory, getPendingWeightChangeRequestsForApprover, approveWeightChangeRequest, rejectWeightChangeRequest } from '@/lib/firestore';
 import Header from '@/components/layout/Header';
 import GoalStatusBadge from '@/components/goals/GoalStatusBadge';
 import AuthGuard from '@/components/layout/AuthGuard';
@@ -22,10 +23,16 @@ import {
   getOrgChain as sharedGetOrgChain,
   getMyApprovalRole as sharedGetMyApprovalRole,
   getApprovalRowState,
+  topExecOrgOf,
+  approvalStepName,
   stageLabel,
   approverTitle,
   type ApprovalRole,
 } from '@/lib/approval-filters';
+import {
+  myApprovalOrgIds, buildApprovalTeams, approvalGuide, goalParticipants, participantsAfterApproval,
+  type ApprovalTeam, type GoalParticipant,
+} from '@/lib/approval-groups';
 
 export default function ApprovalsPage() {
   return (
@@ -54,13 +61,18 @@ const GOAL_TYPE_BADGE: Record<string, { label: string; cls: string }> = {
 
 function ApprovalsContent() {
   const { userProfile } = useAuth();
-  const { isYearLocked } = useActiveYear();
+  const { activeYear, isYearLocked } = useActiveYear();
   const [goals,   setGoals]   = useState<Goal[]>([]);
   const [users,   setUsers]   = useState<Record<string, AppUser>>({});
   const [allOrgs, setAllOrgs] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [weightReqs, setWeightReqs] = useState<WeightChangeRequest[]>([]); // 가중치 변경 약식 승인 대기
+  // 팀별 구분 — 맡은 팀이 둘 이상인 책임자용 (판정은 lib/approval-groups)
+  const [myOrgIds, setMyOrgIds] = useState<string[]>([]);               // 내가 목표를 승인하는 조직
+  const [yearGoals, setYearGoals] = useState<Goal[] | null>(null);      // 그 조직들의 활성 연도 목표 전체(불러오기 전·실패 시 null)
+  // 고른 팀은 주소에 남긴다 — 목표를 열어 처리하고 뒤로 오면 보던 팀이 그대로이고, 메뉴로 새로 들어오면 전체부터 보인다
+  const teamParam = useSearchParams()?.get('team') ?? '';
 
   async function load() {
     if (!userProfile) return;
@@ -93,6 +105,17 @@ function ApprovalsContent() {
 
       const pendingGoals = await getPendingGoalsByOrganizations(scopeOrgIds);
       setGoals(pendingGoals);
+
+      // 팀별 현황(그 팀의 올해 목표 전체)은 맡은 조직이 둘 이상일 때만 — 대기 목록이 먼저 뜨도록 기다리지 않는다
+      const mine = myApprovalOrgIds(scopeOrgIds, orgsData, userProfile);
+      setMyOrgIds(mine);
+      if (mine.length >= 2) {
+        getGoalsByOrganizations(mine, activeYear).then(setYearGoals).catch(e => {
+          console.error('팀별 목표 현황 로드 실패:', e);
+          setYearGoals(null);
+          toast.error('팀별 목표 현황을 불러오지 못했습니다. 대기 건은 그대로 처리할 수 있습니다.');
+        });
+      }
     } catch (e) {
       console.error('승인 대기함 로드 실패:', e);
     } finally {
@@ -154,6 +177,11 @@ function ApprovalsContent() {
     return chain.some(o => o.type === 'HEADQUARTERS' && !!o.leaderId) && chain.some(o => o.type === 'DIVISION');
   }
 
+  /** 부문 위에 상위임원 단계가 있는지 — 있으면 최종 승인자는 임원이 아니라 상위임원이다 */
+  function hasTopExec(g: Goal | undefined) {
+    return !!g?.organizationId && !!topExecOrgOf(getOrgChain(g.organizationId, allOrgs));
+  }
+
   // 목표의 팀에 명시적 팀장이 없는 경우(leaderId 미지정) — 본부장/임원이 1차 대행
   function teamHasNoLead(g: Goal): boolean {
     if (!g.organizationId) return false;
@@ -194,6 +222,7 @@ function ApprovalsContent() {
     if (!userProfile) return;
     if (isYearLocked(goal.cycleYear)) { toast.error(`${goal.cycleYear}년은 확정된 연도입니다. 승인 처리가 불가합니다.`); return; }
     setActionLoading(goal.id);
+    const nextStep = `${hasTopExec(goal) ? '상위임원' : '임원'}의 최종 승인을 기다립니다.`;
     try {
       if (promoteToTask) {
         await updateGoal(goal.id, {
@@ -208,9 +237,9 @@ function ApprovalsContent() {
           goalId: goal.id, changedBy: userProfile.id,
           changeType: 'APPROVED',
           previousStatus: goal.status, newStatus: 'LEAD_APPROVED',
-          comment: '과제업무로 전환 승인. 임원의 최종 승인을 기다립니다.',
+          comment: `과제업무로 전환 승인. ${nextStep}`,
         });
-        toast.success('과제업무로 전환했습니다. 임원의 최종 승인을 기다립니다.');
+        toast.success(`과제업무로 전환했습니다. ${nextStep}`);
       } else {
         await updateGoal(goal.id, {
           promotionStatus: 'REJECTED',
@@ -222,9 +251,9 @@ function ApprovalsContent() {
           goalId: goal.id, changedBy: userProfile.id,
           changeType: 'APPROVED',
           previousStatus: goal.status, newStatus: 'LEAD_APPROVED',
-          comment: '주요업무 1차 승인 완료. 임원의 최종 승인을 기다립니다.',
+          comment: `주요업무 1차 승인 완료. ${nextStep}`,
         });
-        toast.success('주요업무 1차 승인. 임원의 최종 승인을 기다립니다.');
+        toast.success(`주요업무 1차 승인. ${nextStep}`);
       }
       await load();
     } catch {
@@ -236,192 +265,174 @@ function ApprovalsContent() {
 
   // ── 렌더 ─────────────────────────────────────────────────────
 
-  // 현재 사용자의 대표 역할 (헤더 문구용) — CEO 는 결재 라인 미참여
-  const representativeRole = userProfile
-    ? (goals.length > 0 ? myRole(goals[0]) : null) ?? (
-        userProfile.role === 'EXECUTIVE' ? 'EXEC' :
-        userProfile.role === 'TEAM_LEAD' ? 'TEAM_LEAD' : null
-      )
-    : null;
+  // 팀별 구분 — 맡은 팀이 둘 이상인 책임자(겸직 팀장·본부장·임원)에게만. 하나면 종전처럼 요청 종류별 목록만 보여 준다.
+  const teams = userProfile && !loading
+    ? buildApprovalTeams({
+        me: userProfile, allOrgs, users: Object.values(users), myOrgIds,
+        goals: [...approvalGoals, ...completionGoals, ...abandonGoals], weightReqs, yearGoals,
+      })
+    : [];
+  const byTeam = teams.length >= 2;
+  const selectedTeam = byTeam ? teams.find(t => t.orgId === teamParam) : undefined;
+  const waitingCount = (t: ApprovalTeam) => t.goals.length + t.weightReqs.length;
+  // 전체 보기에서는 처리할 건이 있는 팀을 위에(그 안에서는 조직도 순서)
+  const shownTeams = selectedTeam ? [selectedTeam]
+    : [...teams].sort((a, b) => Number(waitingCount(b) > 0) - Number(waitingCount(a) > 0));
 
-  const approvalSectionLabel =
-    representativeRole === 'TEAM_LEAD' ? '목표 승인 요청 — 1차 승인' :
-    representativeRole === 'HQ_HEAD'   ? '목표 승인 요청 — 2차 승인 (본부)' :
-    '목표 승인 요청 — 최종 승인';
+  function selectTeam(orgId: string) {
+    window.history.replaceState(null, '', `${window.location.pathname}${orgId ? `?team=${encodeURIComponent(orgId)}` : ''}`);
+  }
 
-  const completionSectionLabel =
-    representativeRole === 'TEAM_LEAD' ? '완료 확인 요청 — 1차 확인' :
-    representativeRole === 'HQ_HEAD'   ? '완료 확인 요청 — 2차 확인 (본부)' :
-    '완료 확인 요청 — 최종 확인';
+  function rowStateOf(goal: Goal) {
+    return userProfile
+      ? getApprovalRowState(goal, allOrgs, users, userProfile.id, userProfile.role)
+      : { state: 'NONE' as const };
+  }
+
+  function renderRows(list: Goal[]) {
+    return (
+      <div className="space-y-2">
+        {list.map(goal => {
+          const rs = rowStateOf(goal);
+          return (
+            <ApprovalRow
+              key={goal.id}
+              goal={goal}
+              requester={users[goal.userId]}
+              requesterOrgName={allOrgs.find(o => o.id === users[goal.userId]?.organizationId)?.name}
+              participants={goalParticipants(goal, users, allOrgs)}
+              participantsAfter={participantsAfterApproval(goal, users, allOrgs)}
+              approvalRole={myRole(goal) ?? 'TEAM_LEAD'}
+              actionLoading={actionLoading === goal.id}
+              onPromotionApprove={handlePromotionApprove}
+              isUpstream={rs.state === 'UPSTREAM'}
+              pendingStageLabel={rs.pendingStage ? approverTitle(rs.pendingStage.userId, Object.values(users), stageLabel(rs.pendingStage.role)) : undefined}
+            />
+          );
+        })}
+      </div>
+    );
+  }
+
+  /** 요청 종류별 목록 — 맡은 팀이 하나면 화면 전체가, 둘 이상이면 팀마다 이 목록이 된다 */
+  function renderSections(
+    list: { approval: Goal[]; completion: Goal[]; abandon: Goal[]; weights: WeightChangeRequest[] },
+  ) {
+    // 한 팀의 목록이라 결재선이 모두 같다 — 첫 건으로 내 단계를 정한다. 불러오는 동안에는 건이 없으므로 단계를 적지 않는다.
+    const first = [...list.approval, ...list.completion, ...list.abandon][0];
+    const role = first ? myRole(first) : null;
+    const step = role && approvalStepName(role, hasTopExec(first));
+    const suffix = role === 'HQ_HEAD' ? ' (본부)' : '';
+    const guide = approvalGuide(role, hasHQ(first), hasTopExec(first));
+    return (
+      <>
+        {/* 가중치 배분 변경 요청 (약식 승인) */}
+        {list.weights.length > 0 && (
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-gray-700">가중치 배분 변경 요청 ({list.weights.length})</h3>
+            <p className="text-xs text-gray-400">팀원이 제출한 핵심목표 가중치 배분(합 100%)입니다. 변경 전·후를 확인하고 승인하세요.</p>
+            {list.weights.map(req => (
+              <WeightRequestCard
+                key={req.id}
+                req={req}
+                busy={actionLoading === `w_${req.id}`}
+                onApprove={() => handleWeightApprove(req)}
+                onReject={() => { setWeightRejectComment(''); setWeightRejectTarget(req); }}
+              />
+            ))}
+          </section>
+        )}
+
+        {/* 목표 승인 요청 */}
+        {(loading || list.approval.length > 0) && (
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-gray-700">
+              목표 승인 요청{step && ` — ${step} 승인${suffix}`} ({list.approval.length})
+            </h3>
+            {guide && <p className="text-xs text-gray-400">{guide}</p>}
+            {loading ? <SkeletonList /> : renderRows(list.approval)}
+          </section>
+        )}
+
+        {/* 완료 확인 요청 */}
+        {(loading || list.completion.length > 0) && (
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-gray-700">
+              완료 확인 요청{step && ` — ${step} 확인${suffix}`} ({list.completion.length})
+            </h3>
+            {loading ? <SkeletonList /> : renderRows(list.completion)}
+          </section>
+        )}
+
+        {/* 포기 요청 */}
+        {(loading || list.abandon.length > 0) && (
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-gray-700">포기 요청 ({list.abandon.length})</h3>
+            {loading ? <SkeletonList /> : renderRows(list.abandon)}
+          </section>
+        )}
+      </>
+    );
+  }
 
   return (
     <div className="flex flex-col h-full">
       <Header title="승인 대기함" />
       <div className="flex-1 p-6 space-y-6">
 
+        {/* 팀 탭 — 맡은 팀이 둘 이상일 때만. 숫자는 그 팀의 대기 건수 */}
+        {byTeam && (
+          <div className="flex flex-wrap gap-1 border-b">
+            {[{ orgId: '', name: '전체', count: teams.reduce((n, t) => n + waitingCount(t), 0) },
+              ...teams.map(t => ({ orgId: t.orgId, name: t.name, count: waitingCount(t) }))].map(tab => {
+              const isActive = tab.orgId === (selectedTeam?.orgId ?? '');
+              return (
+                <button
+                  key={tab.orgId || 'all'}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => selectTeam(tab.orgId)}
+                  className={cn('inline-flex items-center gap-1.5 px-3 md:px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors',
+                    isActive ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300')}
+                >
+                  {tab.name}
+                  <span className={cn('rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none',
+                    tab.count === 0 ? 'bg-gray-100 text-gray-400' : isActive ? 'bg-blue-600 text-white' : 'bg-blue-50 text-blue-700')}>
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {isEmpty && !loading && (
-          <div className="flex flex-col items-center justify-center py-20 text-gray-400">
+          <div className={cn('flex flex-col items-center justify-center text-gray-400', byTeam ? 'py-8' : 'py-20')}>
             <CheckSquare className="mb-3 h-10 w-10" />
             <p className="text-sm">처리할 항목이 없습니다.</p>
           </div>
         )}
 
-        {/* 가중치 배분 변경 요청 (약식 승인) */}
-        {weightReqs.length > 0 && (
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-gray-700">가중치 배분 변경 요청 ({weightReqs.length})</h3>
-            <p className="text-xs text-gray-400">팀원이 제출한 핵심목표 가중치 배분(합 100%)입니다. 변경 전·후를 확인하고 승인하세요.</p>
-            {weightReqs.map(req => {
-              const keys = Array.from(new Set([...Object.keys(req.after ?? {}), ...Object.keys(req.before ?? {})]));
-              const busy = actionLoading === `w_${req.id}`;
-              return (
-                <div key={req.id} className="rounded-xl border bg-white p-4 shadow-sm space-y-3">
-                  <div className="text-sm font-semibold text-gray-900">
-                    {req.userName ?? req.userId} <span className="text-xs font-normal text-gray-400">· {req.cycleYear}년 핵심목표 가중치</span>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr className="text-xs text-gray-400 border-b">
-                          <th className="py-1.5 text-left font-medium">목표</th>
-                          <th className="py-1.5 w-20 text-right font-medium">변경 전</th>
-                          <th className="py-1.5 w-20 text-right font-medium">변경 후</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {keys.map(k => {
-                          const b = req.before?.[k] ?? 0;
-                          const a = req.after?.[k] ?? 0;
-                          const changed = b !== a;
-                          return (
-                            <tr key={k} className="border-b last:border-0">
-                              <td className="py-1.5 text-gray-700">{req.titles?.[k] ?? k}</td>
-                              <td className="py-1.5 text-right text-gray-400">{b}%</td>
-                              <td className={cn('py-1.5 text-right font-medium', changed ? 'text-indigo-600' : 'text-gray-500')}>{a}%</td>
-                            </tr>
-                          );
-                        })}
-                        <tr className="font-semibold">
-                          <td className="py-1.5 text-gray-500 text-xs">합계</td>
-                          <td className="py-1.5 text-right text-gray-400">{keys.reduce((s, k) => s + (req.before?.[k] ?? 0), 0)}%</td>
-                          <td className="py-1.5 text-right text-indigo-600">{keys.reduce((s, k) => s + (req.after?.[k] ?? 0), 0)}%</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                  <div className="flex justify-end gap-2">
-                    <Button variant="outline" size="sm" disabled={busy} onClick={() => { setWeightRejectComment(''); setWeightRejectTarget(req); }}>반려</Button>
-                    <Button size="sm" disabled={busy} onClick={() => handleWeightApprove(req)}>{busy ? '처리 중…' : '승인'}</Button>
-                  </div>
-                </div>
-              );
+        {byTeam ? shownTeams.map(team => (
+          <TeamBlock
+            key={team.orgId}
+            team={team}
+            year={activeYear}
+            nextCount={team.goals.filter(g => rowStateOf(g).state === 'NEXT').length + team.weightReqs.length}
+            users={users}
+            allOrgs={allOrgs}
+            showAllGoals={!!selectedTeam}
+          >
+            {waitingCount(team) > 0 && renderSections({
+              approval: approvalGoals.filter(g => team.goals.includes(g)),
+              completion: completionGoals.filter(g => team.goals.includes(g)),
+              abandon: abandonGoals.filter(g => team.goals.includes(g)),
+              weights: team.weightReqs,
             })}
-          </section>
-        )}
-
-        {/* 목표 승인 요청 */}
-        {(loading || approvalGoals.length > 0) && (
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-gray-700">
-              {approvalSectionLabel} ({approvalGoals.length})
-            </h3>
-            {representativeRole === 'TEAM_LEAD' && (
-              <p className="text-xs text-gray-400">
-                1차 승인 후{hasHQ(approvalGoals[0] ?? goals[0]) ? ' 본부장 2차 승인을 거쳐' : ''} 임원에게 최종 승인 요청이 갑니다.
-              </p>
-            )}
-            {representativeRole === 'HQ_HEAD' && (
-              <p className="text-xs text-gray-400">팀장 1차 승인 완료된 목표입니다. 승인 후 담당 임원에게 최종 승인 요청이 갑니다.</p>
-            )}
-            {representativeRole === 'EXEC' && (
-              <p className="text-xs text-gray-400">팀원 목표(1차 승인 완료) 및 팀장 목표의 최종 승인입니다.</p>
-            )}
-            {loading ? <SkeletonList /> : (
-              <div className="space-y-2">
-                {approvalGoals.map(goal => {
-                  const rs = userProfile
-                    ? getApprovalRowState(goal, allOrgs, users, userProfile.id, userProfile.role)
-                    : { state: 'NONE' as const };
-                  return (
-                    <ApprovalRow
-                      key={goal.id}
-                      goal={goal}
-                      requester={users[goal.userId]}
-                      requesterOrgName={allOrgs.find(o => o.id === users[goal.userId]?.organizationId)?.name}
-                      approvalRole={myRole(goal) ?? 'TEAM_LEAD'}
-                      actionLoading={actionLoading === goal.id}
-                      onPromotionApprove={handlePromotionApprove}
-                      isUpstream={rs.state === 'UPSTREAM'}
-                      pendingStageLabel={rs.pendingStage ? approverTitle(rs.pendingStage.userId, Object.values(users), stageLabel(rs.pendingStage.role)) : undefined}
-                    />
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* 완료 확인 요청 */}
-        {(loading || completionGoals.length > 0) && (
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-gray-700">
-              {completionSectionLabel} ({completionGoals.length})
-            </h3>
-            {loading ? <SkeletonList /> : (
-              <div className="space-y-2">
-                {completionGoals.map(goal => {
-                  const rs = userProfile
-                    ? getApprovalRowState(goal, allOrgs, users, userProfile.id, userProfile.role)
-                    : { state: 'NONE' as const };
-                  return (
-                    <ApprovalRow
-                      key={goal.id}
-                      goal={goal}
-                      requester={users[goal.userId]}
-                      requesterOrgName={allOrgs.find(o => o.id === users[goal.userId]?.organizationId)?.name}
-                      approvalRole={myRole(goal) ?? 'TEAM_LEAD'}
-                      actionLoading={actionLoading === goal.id}
-                      onPromotionApprove={handlePromotionApprove}
-                      isUpstream={rs.state === 'UPSTREAM'}
-                      pendingStageLabel={rs.pendingStage ? approverTitle(rs.pendingStage.userId, Object.values(users), stageLabel(rs.pendingStage.role)) : undefined}
-                    />
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* 포기 요청 */}
-        {(loading || abandonGoals.length > 0) && (
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-gray-700">
-              포기 요청 ({abandonGoals.length})
-            </h3>
-            {loading ? <SkeletonList /> : (
-              <div className="space-y-2">
-                {abandonGoals.map(goal => {
-                  const rs = userProfile
-                    ? getApprovalRowState(goal, allOrgs, users, userProfile.id, userProfile.role)
-                    : { state: 'NONE' as const };
-                  return (
-                    <ApprovalRow
-                      key={goal.id}
-                      goal={goal}
-                      requester={users[goal.userId]}
-                      requesterOrgName={allOrgs.find(o => o.id === users[goal.userId]?.organizationId)?.name}
-                      approvalRole={myRole(goal) ?? 'TEAM_LEAD'}
-                      actionLoading={actionLoading === goal.id}
-                      onPromotionApprove={handlePromotionApprove}
-                      isUpstream={rs.state === 'UPSTREAM'}
-                      pendingStageLabel={rs.pendingStage ? approverTitle(rs.pendingStage.userId, Object.values(users), stageLabel(rs.pendingStage.role)) : undefined}
-                    />
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        )}
+          </TeamBlock>
+        )) : renderSections({
+          approval: approvalGoals, completion: completionGoals, abandon: abandonGoals, weights: weightReqs,
+        })}
       </div>
 
       {/* 가중치 배분 반려 — 사유 입력 다이얼로그 */}
@@ -451,12 +462,167 @@ function ApprovalsContent() {
   );
 }
 
+// ── 팀 묶음 ───────────────────────────────────────────────────
+
+interface TeamBlockProps {
+  team: ApprovalTeam;
+  year: number;
+  nextCount: number;             // 내 차례인 건수
+  users: Record<string, AppUser>;
+  allOrgs: Organization[];
+  showAllGoals: boolean;         // 팀 하나를 골라 볼 때 — 그 밖의 목표도 펼쳐 둔다
+  children: React.ReactNode;     // 대기 건 목록
+}
+
+/** 한 팀의 대기 건 + 그 팀의 올해 목표 현황(전체 건수 · 목표가 없는 사람 · 대기함에 없는 목표) */
+function TeamBlock({ team, year, nextCount, users, allOrgs, showAllGoals, children }: TeamBlockProps) {
+  const [open, setOpen] = useState(false);
+  const status = team.year;
+  const total = team.goals.length + team.weightReqs.length;
+  const expanded = showAllGoals || open;
+  const others = status?.others ?? [];
+  const othersLabel = total > 0 ? '그 밖의 목표' : '팀 목표';   // 대기 건이 없으면 이 목록이 팀 목표의 전부다
+  return (
+    <section className="rounded-2xl border bg-white shadow-sm overflow-hidden">
+      <div className="px-5 py-3.5 bg-gradient-to-r from-blue-50 to-white">
+        <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+          <div className="min-w-0">
+            <h2 className="text-base font-bold text-gray-900">
+              {team.name}
+              {team.path && <span className="ml-2 text-xs font-normal text-gray-400">{team.path}</span>}
+            </h2>
+            {status && (
+              <p className="mt-0.5 text-xs text-gray-500">
+                {year}년 목표 <b className="text-gray-700">{status.total}건</b>
+                {status.total > 0 && <> · 승인 대기 {status.waiting} · 진행 중 {status.active} · 완료 {status.completed}</>}
+                {status.joined > 0 && <> · 다른 팀 목표에 참여 {status.joined}건</>}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+            {nextCount > 0 && <span className="rounded-full bg-blue-600 px-2.5 py-1 text-white">내 차례 {nextCount}건</span>}
+            {total > nextCount && <span className="rounded-full bg-gray-100 px-2.5 py-1 text-gray-500">앞 단계 검토 중 {total - nextCount}건</span>}
+            {total === 0 && <span className="py-1 text-gray-400">처리할 항목 없음</span>}
+          </div>
+        </div>
+        {status && status.without.length > 0 && (
+          <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <UserX className="mr-1 -mt-0.5 inline h-3.5 w-3.5" />
+            <b>올라온 목표가 없는 사람 {status.without.length}명</b> — {status.without.map(u => u.name).join(', ')}
+          </p>
+        )}
+      </div>
+
+      {(total > 0 || others.length > 0) && (
+        <div className="border-t p-4 space-y-5">
+          {children}
+          {others.length > 0 && (
+            <div className="space-y-2">
+              {showAllGoals ? (
+                <h3 className="text-sm font-semibold text-gray-700">
+                  {othersLabel} ({others.length})
+                  <span className="ml-1.5 text-xs font-normal text-gray-400">이미 승인됐거나 다른 단계에서 검토 중인 목표</span>
+                </h3>
+              ) : (
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  onClick={() => setOpen(v => !v)}
+                  className="flex w-full items-center justify-between rounded-lg border bg-gray-50 px-3 py-2 text-sm text-gray-600 hover:bg-gray-100 transition-colors"
+                >
+                  <span>{othersLabel} {others.length}건 {open ? '접기' : '보기'}</span>
+                  {open ? <ChevronUp className="h-4 w-4 text-gray-400" /> : <ChevronDown className="h-4 w-4 text-gray-400" />}
+                </button>
+              )}
+              {expanded && others.map(goal => (
+                <TeamGoalRow
+                  key={goal.id}
+                  goal={goal}
+                  participants={goalParticipants(goal, users, allOrgs)}
+                  fromOrgName={goal.organizationId !== team.orgId ? allOrgs.find(o => o.id === goal.organizationId)?.name : undefined}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** 대기함에 없는 팀 목표 한 줄 — 상태 · 제목 · 참여 인원 */
+function TeamGoalRow({ goal, participants, fromOrgName }: { goal: Goal; participants: GoalParticipant[]; fromOrgName?: string }) {
+  return (
+    <Link href={`/goals/${goal.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-white px-3 py-2 hover:shadow-sm transition-shadow">
+      <GoalStatusBadge goal={goal} unifyActive />
+      <span className="flex min-w-[10rem] flex-1 items-center gap-1.5 text-sm text-gray-800">
+        {goal.isConfidential && <span title="대내외비"><Lock className="h-3 w-3 text-red-500" /></span>}
+        <span className="line-clamp-1">{goal.title}</span>
+      </span>
+      <span className="flex items-center gap-1 text-xs text-gray-500">
+        {fromOrgName && <span className="mr-1 rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-500">{fromOrgName} 목표에 참여</span>}
+        {participants.length > 1 ? <Users className="h-3.5 w-3.5 shrink-0 text-purple-500" /> : <User className="h-3.5 w-3.5 shrink-0" />}
+        {participantNames(participants)}
+      </span>
+    </Link>
+  );
+}
+
+// ── 가중치 배분 변경 요청 카드 ────────────────────────────────
+
+function WeightRequestCard({ req, busy, onApprove, onReject }: { req: WeightChangeRequest; busy: boolean; onApprove: () => void; onReject: () => void }) {
+  const keys = Array.from(new Set([...Object.keys(req.after ?? {}), ...Object.keys(req.before ?? {})]));
+  return (
+    <div className="rounded-xl border bg-white p-4 shadow-sm space-y-3">
+      <div className="text-sm font-semibold text-gray-900">
+        {req.userName ?? req.userId} <span className="text-xs font-normal text-gray-400">· {req.cycleYear}년 핵심목표 가중치</span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-xs text-gray-400 border-b">
+              <th className="py-1.5 text-left font-medium">목표</th>
+              <th className="py-1.5 w-20 text-right font-medium">변경 전</th>
+              <th className="py-1.5 w-20 text-right font-medium">변경 후</th>
+            </tr>
+          </thead>
+          <tbody>
+            {keys.map(k => {
+              const b = req.before?.[k] ?? 0;
+              const a = req.after?.[k] ?? 0;
+              const changed = b !== a;
+              return (
+                <tr key={k} className="border-b last:border-0">
+                  <td className="py-1.5 text-gray-700">{req.titles?.[k] ?? k}</td>
+                  <td className="py-1.5 text-right text-gray-400">{b}%</td>
+                  <td className={cn('py-1.5 text-right font-medium', changed ? 'text-indigo-600' : 'text-gray-500')}>{a}%</td>
+                </tr>
+              );
+            })}
+            <tr className="font-semibold">
+              <td className="py-1.5 text-gray-500 text-xs">합계</td>
+              <td className="py-1.5 text-right text-gray-400">{keys.reduce((s, k) => s + (req.before?.[k] ?? 0), 0)}%</td>
+              <td className="py-1.5 text-right text-indigo-600">{keys.reduce((s, k) => s + (req.after?.[k] ?? 0), 0)}%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div className="flex justify-end gap-2">
+        <Button variant="outline" size="sm" disabled={busy} onClick={onReject}>반려</Button>
+        <Button size="sm" disabled={busy} onClick={onApprove}>{busy ? '처리 중…' : '승인'}</Button>
+      </div>
+    </div>
+  );
+}
+
 // ── ApprovalRow ───────────────────────────────────────────────
 
 interface ApprovalRowProps {
   goal: Goal;
   requester?: AppUser;
   requesterOrgName?: string;
+  participants: GoalParticipant[];                // 참여 인원(수행자 먼저)
+  participantsAfter: GoalParticipant[] | null;    // 수행자 변경 요청이면 승인 뒤의 참여 인원
   approvalRole: ApprovalRole;
   actionLoading: boolean;
   onPromotionApprove: (goal: Goal, promoteToTask: boolean) => void;
@@ -464,7 +630,7 @@ interface ApprovalRowProps {
   pendingStageLabel?: string;    // 다음 처리 대기 단계 라벨 (예: '팀장', '본부장')
 }
 
-function ApprovalRow({ goal, requester, requesterOrgName, approvalRole, actionLoading, onPromotionApprove, isUpstream, pendingStageLabel }: ApprovalRowProps) {
+function ApprovalRow({ goal, requester, requesterOrgName, participants, participantsAfter, approvalRole, actionLoading, onPromotionApprove, isUpstream, pendingStageLabel }: ApprovalRowProps) {
   // v0.76: 이관·공동 분류 우선
   let typeBadge: { label: string; cls: string } | null = null;
   if (goal.previousOwnerId) typeBadge = GOAL_TYPE_BADGE['TRANSFERRED'];
@@ -519,6 +685,21 @@ function ApprovalRow({ goal, requester, requesterOrgName, approvalRole, actionLo
               </span>
               {goal.goalType === 'TASK' && <span>가중치 {goal.weight}%</span>}
             </div>
+            {/* 참여 인원 — 누가 함께 맡는 업무인지 승인 전에 보이게 (2026-12-31) */}
+            {(goal.collaboratorIds?.length ?? 0) === 0 ? (
+              <p className="text-xs text-gray-400"><User className="mr-1 -mt-0.5 inline h-3.5 w-3.5" />단독 수행</p>
+            ) : participants.length > 0 && (
+              <p className="text-xs text-gray-700">
+                <Users className="mr-1 -mt-0.5 inline h-3.5 w-3.5 text-purple-500" />
+                <b className="font-semibold">참여 인원 {participants.length}명</b> {participantNames(participants)}
+              </p>
+            )}
+            {participantsAfter && participantsAfter.length > 0 && (
+              <p className="text-xs text-amber-700">
+                <Users className="mr-1 -mt-0.5 inline h-3.5 w-3.5" />
+                <b className="font-semibold">수행자 변경 요청 — 승인되면 {participantsAfter.length}명</b> {participantNames(participantsAfter, goal.pendingOwnerId)}
+              </p>
+            )}
           </div>
         </Link>
         <div className="shrink-0 flex items-center gap-2">
@@ -551,6 +732,12 @@ function ApprovalRow({ goal, requester, requesterOrgName, approvalRole, actionLo
       </div>
     </div>
   );
+}
+
+/** 참여 인원 이름 — 목표의 팀이 아닌 사람은 조직 이름을, 새로 맡을 사람은 '새 수행자'를 붙인다 */
+function participantNames(people: GoalParticipant[], newOwnerId?: string) {
+  return people.map(p =>
+    p.id === newOwnerId ? `${p.name}(새 수행자)` : p.orgName ? `${p.name}(${p.orgName})` : p.name).join(', ');
 }
 
 function SkeletonList() {

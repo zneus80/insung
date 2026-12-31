@@ -444,6 +444,16 @@ export function stageLabel(role: ApprovalRole): string {
 }
 
 /**
+ * 결재 단계 이름 — '1차 승인' · '부문 승인' · '최종 확인' 같은 화면 문구의 앞말. (2026-12-31)
+ * 부문 위에 상위임원이 있으면 임원(부문) 단계는 중간 단계다 — '최종'은 상위임원에게만 쓴다.
+ */
+export function approvalStepName(role: ApprovalRole, hasTopExec: boolean): '1차' | '2차' | '부문' | '최종' {
+  if (role === 'TEAM_LEAD') return '1차';
+  if (role === 'HQ_HEAD') return '2차';
+  return role === 'EXEC' && hasTopExec ? '부문' : '최종';
+}
+
+/**
  * 상위임원(TOP_EXEC) 결재 단계 조직 — 임원 단계 DIVISION의 부모가 또 DIVISION(상위조직)일 때 그 상위 DIVISION.
  * 현재 조직에는 DIVISION-밑-DIVISION 이 없어 항상 undefined → 기존 동작 무변경.
  * 영업부문 재배치(상위조직 DIVISION → 부문 DIVISION → …) 후에만 활성. leaderId 없는 상위조직은 결재단계로 보지 않음.
